@@ -5,15 +5,18 @@ mod clipboard;
 mod editor;
 mod gemini;
 mod hover;
+mod http;
 mod layout;
+mod lyrics;
 mod media;
 mod motion;
 mod render;
+mod timer;
 mod tray;
 mod vault;
 
 use std::cell::RefCell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -22,6 +25,7 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -38,9 +42,11 @@ use assistant::{Assistant, Key, WM_ASSISTANT, split_translation};
 use editor::{Editor, Move};
 use hover::Hover;
 use layout::{Hit, Page};
+use lyrics::{Lyrics, WM_LYRICS};
 use media::{Command, Media, Snapshot, WM_MEDIA};
 use motion::Spring;
 use render::{Scene, Surface};
+use timer::Timer;
 
 const POLL: usize = 1;
 const REDRAW: usize = 2;
@@ -49,9 +55,11 @@ const HIDDEN_POLL_MS: u32 = 500;
 const BARS_MS: u32 = 33;
 const PLAYER_MS: u32 = 250;
 const COVER_CHECK_MS: u64 = 500;
+const MINUTE: u64 = 60;
 const BLINK_MS: u128 = 530;
 const PAGE_TURN_MS: u128 = 220;
 const WHEEL_STEP: f32 = 36.0;
+const LONGEST_GLIDE: f32 = 4.0;
 const KEY_PAGE: windows::core::PCWSTR = w!("https://aistudio.google.com/apikey");
 
 thread_local! {
@@ -85,6 +93,7 @@ struct App {
     hwnd: HWND,
     assistant: Assistant,
     page: Page,
+    reach: (f32, f32),
     width: Spring,
     height: Spring,
     typing: bool,
@@ -96,6 +105,10 @@ struct App {
     surface: Surface,
     media: Media,
     snapshot: Snapshot,
+    lyrics: Lyrics,
+    line: Spring,
+    timer: Timer,
+    timer_label: Option<String>,
     hover: Hover,
     open: Spring,
     wide: Spring,
@@ -128,6 +141,7 @@ impl App {
             hwnd,
             assistant: Assistant::new(hwnd),
             page: Page::Music,
+            reach: Page::Music.size(),
             width,
             height,
             typing: false,
@@ -137,8 +151,12 @@ impl App {
             last_key: now,
             last_turn: now,
             surface: Surface::new(scale)?,
-            media: Media::start(hwnd, (layout::ART.w * scale).ceil() as u32),
+            media: Media::start(hwnd, (layout::PLAYER.art.w * scale).ceil() as u32),
             snapshot: Snapshot::default(),
+            lyrics: Lyrics::new(hwnd),
+            line: Spring::default(),
+            timer: Timer::default(),
+            timer_label: None,
             hover: Hover::default(),
             open: Spring::default(),
             wide: Spring::default(),
@@ -184,7 +202,7 @@ impl App {
     fn covers(&self, at: POINT) -> bool {
         let (x, y) = self.local(at);
         let (width, height) = if self.is_open() {
-            self.page.size()
+            self.reach
         } else if self.wide.target() > 0.5 {
             layout::PLAYING
         } else {
@@ -196,7 +214,11 @@ impl App {
 
     fn hit(&self, at: POINT) -> Option<Hit> {
         let (x, y) = self.local(at);
-        layout::hit(self.page, self.assistant.ready(), x, y).filter(|hit| self.allowed(*hit))
+        let ready = match self.page {
+            Page::Focus => self.timer.is_counting(),
+            _ => self.assistant.ready(),
+        };
+        layout::hit(self.page, ready, x, y).filter(|hit| self.allowed(*hit))
     }
 
     fn allowed(&self, hit: Hit) -> bool {
@@ -211,6 +233,8 @@ impl App {
     }
 
     fn turn_to(&mut self, page: Page) {
+        let (old, new) = (self.page.size(), page.size());
+        self.reach = (old.0.max(new.0), old.1.max(new.1));
         self.page = page;
         self.width.set_target(page.size().0);
         self.height.set_target(page.size().1);
@@ -218,6 +242,54 @@ impl App {
         self.dirty = true;
         if page.field().is_none() {
             self.stop_typing();
+        }
+        self.lyrics.retry();
+        self.follow_lyrics();
+    }
+
+    fn follow_lyrics(&mut self) {
+        if self.is_open()
+            && self.page == Page::Lyrics
+            && let Some(track) = &self.snapshot.track
+        {
+            self.lyrics.follow(track);
+        }
+    }
+
+    fn glide(&mut self) {
+        let Some((position, _)) =
+            self.snapshot.track.as_ref().and_then(|track| track.progress(Instant::now()))
+        else {
+            return;
+        };
+        if self.page != Page::Lyrics || !self.is_open() {
+            return;
+        }
+        if let Some(line) = self.lyrics.line_at(position)
+            && line != self.line.target()
+        {
+            self.line.set_target(line);
+            if (line - self.line.value()).abs() > LONGEST_GLIDE {
+                self.line.finish();
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn count_down(&mut self) {
+        let now = Instant::now();
+        if self.timer.just_finished(now) {
+            unsafe {
+                let _ = PlaySoundW(w!("Notification.Default"), None, SND_ALIAS | SND_ASYNC);
+            }
+            if self.is_open() && !self.typing {
+                self.turn_to(Page::Focus);
+            }
+        }
+        let label = self.timer.label(now);
+        if label != self.timer_label {
+            self.timer_label = label;
+            self.dirty = true;
         }
     }
 
@@ -243,17 +315,17 @@ impl App {
 
     fn editor(&mut self) -> Option<&mut Editor> {
         match self.page {
-            Page::Music => None,
             Page::Ask => Some(&mut self.assistant.question),
             Page::Translate => Some(&mut self.assistant.source),
+            _ => None,
         }
     }
 
     fn submit(&mut self) {
         match self.page {
-            Page::Music => {}
             Page::Ask => self.assistant.ask(),
             Page::Translate => self.assistant.translate(),
+            _ => {}
         }
         self.dirty = true;
     }
@@ -334,7 +406,7 @@ impl App {
                 let height = self.surface.text_height(text, layout::RESULT_TEXT.w);
                 (&mut self.assistant.translation_scroll, height - layout::RESULT_TEXT.h)
             }
-            Page::Music => (&mut self.assistant.scroll, 0.0),
+            _ => (&mut self.assistant.scroll, 0.0),
         };
         if room > 0.0 {
             *scroll = (*scroll + change).clamp(0.0, room);
@@ -358,6 +430,7 @@ impl App {
             self.last_cover_check = now_ms;
             self.covered = full_screen_in_front(self.hwnd);
         }
+        self.count_down();
         self.show(!self.hidden && !self.covered);
         if !self.visible {
             return false;
@@ -376,6 +449,13 @@ impl App {
         if let Some(open) = self.hover.update(now_ms, self.covers(at), (at.x, at.y), pressed) {
             self.set_open(open);
         }
+        if self.is_open() {
+            let (x, y) = self.local(at);
+            let (width, height) = self.page.size();
+            if (0.0..width).contains(&x) && (0.0..height).contains(&y) {
+                self.reach = (width, height);
+            }
+        }
         if self.is_open() && self.drag.is_none() {
             let hot = self.hit(at);
             if hot != self.hot {
@@ -384,10 +464,12 @@ impl App {
             self.hot = hot;
         }
 
+        self.glide();
         let seconds =
             if self.animating { self.last_frame.elapsed().as_secs_f32() } else { 1.0 / 120.0 };
         self.last_frame = Instant::now();
-        let mut springs = [&mut self.open, &mut self.wide, &mut self.width, &mut self.height];
+        let mut springs =
+            [&mut self.open, &mut self.wide, &mut self.width, &mut self.height, &mut self.line];
         self.animating = springs.iter().any(|spring| !spring.settled());
         if self.animating {
             let animated = animations_enabled();
@@ -423,6 +505,10 @@ impl App {
             assistant: &self.assistant,
             typing: self.typing,
             caret_on: self.last_key.elapsed().as_millis() / BLINK_MS % 2 == 0,
+            lyrics: &self.lyrics,
+            line: self.line.value(),
+            timer: &self.timer,
+            timer_label: self.timer_label.as_deref(),
         };
         if self.surface.present(self.hwnd, self.center, self.top, &scene).is_err()
             && let Ok(surface) = Surface::new(self.scale)
@@ -485,12 +571,17 @@ impl App {
     }
 
     fn set_open(&mut self, open: bool) {
+        let finished = matches!(self.timer, Timer::Finished);
+        if finished && self.is_open() && !open {
+            self.timer = Timer::Idle;
+        }
         self.open.set_target(if open { 1.0 } else { 0.0 });
         self.hot = None;
         self.drag = None;
         self.selecting = false;
         if open {
             self.media.send(Command::ReadVolume);
+            self.turn_to(if finished { Page::Focus } else { self.page });
         }
         let through = if open { WINDOW_EX_STYLE(0) } else { WS_EX_TRANSPARENT };
         unsafe {
@@ -508,6 +599,7 @@ impl App {
             self.snapshot.volume = volume;
         }
         self.wide.set_target(if self.snapshot.track.is_some() { 1.0 } else { 0.0 });
+        self.follow_lyrics();
         self.dirty = true;
     }
 
@@ -556,6 +648,11 @@ impl App {
                     self.assistant.try_key(&clipboard::read(self.hwnd).unwrap_or_default());
                 }
             }
+            Hit::Start(minutes) => {
+                self.timer = Timer::start(Instant::now(), Duration::from_secs(minutes * MINUTE));
+            }
+            Hit::PauseTimer => self.timer.toggle(Instant::now()),
+            Hit::CancelTimer => self.timer = Timer::Idle,
             Hit::GetKey => unsafe {
                 ShellExecuteW(None, w!("open"), KEY_PAGE, None, None, SW_SHOWNORMAL);
             },
@@ -565,9 +662,9 @@ impl App {
     fn point_caret(&mut self, at: POINT, select: bool) {
         let (x, y) = self.local(at);
         let editor = match self.page {
-            Page::Music => return,
             Page::Ask => &mut self.assistant.question,
             Page::Translate => &mut self.assistant.source,
+            _ => return,
         };
         let index = self.surface.index_at(editor, self.page, x, y);
         editor.go(Move::To(index), select);
@@ -580,7 +677,10 @@ impl App {
         }
         let (x, _) = self.local(at);
         match &mut self.drag {
-            Some(Hit::Seek(part)) => *part = layout::along(&layout::SEEK, x),
+            Some(Hit::Seek(part)) => {
+                let player = self.page.player().unwrap_or(&layout::PLAYER);
+                *part = layout::along(&player.seek, x);
+            }
             Some(Hit::Volume(level)) => {
                 *level = layout::along(&layout::VOLUME, x);
                 self.snapshot.volume = *level;
@@ -713,6 +813,12 @@ extern "system" fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPAR
         WM_ASSISTANT => {
             with_app(|app| {
                 app.assistant.receive();
+                app.dirty = true;
+            });
+        }
+        WM_LYRICS => {
+            with_app(|app| {
+                app.lyrics.receive();
                 app.dirty = true;
             });
         }

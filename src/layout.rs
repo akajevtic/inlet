@@ -50,32 +50,59 @@ pub enum Hit {
     NextLanguage,
     PasteKey,
     GetKey,
+    Start(u64),
+    PauseTimer,
+    CancelTimer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Page {
     Music,
+    Lyrics,
     Ask,
     Translate,
+    Focus,
 }
 
 impl Page {
-    pub const ALL: [Page; 3] = [Page::Music, Page::Ask, Page::Translate];
+    pub const ALL: [Page; 5] = [Page::Music, Page::Lyrics, Page::Ask, Page::Translate, Page::Focus];
 
     pub fn size(self) -> (f32, f32) {
         match self {
             Page::Music => (420.0, 181.0),
+            Page::Lyrics => (456.0, 181.0),
+            Page::Focus => (420.0, 181.0),
             Page::Ask | Page::Translate => WIDEST,
         }
     }
 
     pub fn field(self) -> Option<Rect> {
         match self {
-            Page::Music => None,
             Page::Ask => Some(ASK_INPUT),
             Page::Translate => Some(SOURCE_TEXT),
+            _ => None,
         }
     }
+
+    pub fn player(self) -> Option<&'static Player> {
+        match self {
+            Page::Music => Some(&PLAYER),
+            Page::Lyrics => Some(&SMALL_PLAYER),
+            _ => None,
+        }
+    }
+}
+
+pub struct Player {
+    pub art: Rect,
+    pub title: Rect,
+    pub artist: Rect,
+    pub elapsed: Rect,
+    pub remaining: Rect,
+    pub seek: Rect,
+    pub previous: Rect,
+    pub toggle: Rect,
+    pub next: Rect,
 }
 
 pub const WIDEST: (f32, f32) = (456.0, 200.0);
@@ -89,17 +116,45 @@ pub const OVERSHOOT: f32 = 24.0;
 
 pub const HEADER: Rect = Rect::new(60.0, 19.0, 300.0, 20.0);
 pub const BARS: Rect = Rect::new(359.0, 21.0, 21.0, 16.0);
-pub const ART: Rect = Rect::new(11.0, 37.0, 65.0, 65.0);
-pub const TITLE: Rect = Rect::new(93.0, 63.0, 313.0, 22.0);
-pub const ARTIST: Rect = Rect::new(93.0, 83.0, 313.0, 18.0);
-pub const ELAPSED: Rect = Rect::new(14.0, 112.0, 52.0, 18.0);
-pub const REMAINING: Rect = Rect::new(350.0, 112.0, 56.0, 18.0);
-pub const SEEK: Rect = Rect::new(69.0, 119.0, 276.0, 4.0);
-pub const PREVIOUS: Rect = Rect::new(143.0, 132.0, 34.0, 34.0);
-pub const TOGGLE: Rect = Rect::new(193.0, 132.0, 34.0, 34.0);
-pub const NEXT: Rect = Rect::new(243.0, 132.0, 34.0, 34.0);
+pub const PLAYER: Player = Player {
+    art: Rect::new(11.0, 37.0, 65.0, 65.0),
+    title: Rect::new(93.0, 63.0, 313.0, 22.0),
+    artist: Rect::new(93.0, 83.0, 313.0, 18.0),
+    elapsed: Rect::new(14.0, 112.0, 52.0, 18.0),
+    remaining: Rect::new(350.0, 112.0, 56.0, 18.0),
+    seek: Rect::new(69.0, 119.0, 276.0, 4.0),
+    previous: Rect::new(143.0, 132.0, 34.0, 34.0),
+    toggle: Rect::new(193.0, 132.0, 34.0, 34.0),
+    next: Rect::new(243.0, 132.0, 34.0, 34.0),
+};
+pub const SMALL_PLAYER: Player = Player {
+    art: Rect::new(18.0, 30.0, 50.0, 50.0),
+    title: Rect::new(80.0, 34.0, 116.0, 22.0),
+    artist: Rect::new(80.0, 54.0, 116.0, 18.0),
+    elapsed: Rect::new(18.0, 90.0, 44.0, 18.0),
+    remaining: Rect::new(146.0, 90.0, 50.0, 18.0),
+    seek: Rect::new(60.0, 97.0, 88.0, 4.0),
+    previous: Rect::new(40.0, 114.0, 34.0, 34.0),
+    toggle: Rect::new(90.0, 114.0, 34.0, 34.0),
+    next: Rect::new(140.0, 114.0, 34.0, 34.0),
+};
 pub const VOLUME_ICON: Rect = Rect::new(304.0, 140.0, 18.0, 18.0);
 pub const VOLUME: Rect = Rect::new(328.0, 147.0, 78.0, 4.0);
+
+pub const LYRICS_RULE: Rect = Rect::new(212.0, 22.0, 1.0, 136.0);
+pub const LYRICS: Rect = Rect::new(228.0, 14.0, 212.0, 150.0);
+
+pub const FOCUS_TITLE: Rect = Rect::new(20.0, 35.0, 380.0, 24.0);
+pub const FOCUS_NOTE: Rect = Rect::new(20.0, 59.0, 380.0, 20.0);
+pub const PRESETS: [(Rect, u64); 3] = [
+    (Rect::new(72.0, 99.0, 84.0, 30.0), 15),
+    (Rect::new(168.0, 99.0, 84.0, 30.0), 25),
+    (Rect::new(264.0, 99.0, 84.0, 30.0), 50),
+];
+pub const FOCUS_TIME: Rect = Rect::new(20.0, 31.0, 380.0, 46.0);
+pub const FOCUS_BAR: Rect = Rect::new(110.0, 87.0, 200.0, 4.0);
+pub const PAUSE_TIMER: Rect = Rect::new(120.0, 107.0, 84.0, 30.0);
+pub const CANCEL_TIMER: Rect = Rect::new(216.0, 107.0, 84.0, 30.0);
 
 pub const ASK_ICON: Rect = Rect::new(16.0, 15.0, 20.0, 20.0);
 pub const ASK_INPUT: Rect = Rect::new(44.0, 13.0, 352.0, 24.0);
@@ -139,21 +194,32 @@ pub fn along(track: &Rect, x: f32) -> f32 {
     ((x - track.x) / track.w).clamp(0.0, 1.0)
 }
 
-pub fn hit(page: Page, key_ready: bool, x: f32, y: f32) -> Option<Hit> {
+pub fn hit(page: Page, ready: bool, x: f32, y: f32) -> Option<Hit> {
     if let Some(index) = (0..Page::ALL.len()).find(|index| dot(page, *index).contains(x, y)) {
         return Some(Hit::Page(index));
     }
-    let buttons: &[(Rect, Hit)] = match page {
-        Page::Music => {
-            if SEEK.grow(8.0).contains(x, y) {
-                return Some(Hit::Seek(along(&SEEK, x)));
-            }
-            if VOLUME.grow(10.0).contains(x, y) {
-                return Some(Hit::Volume(along(&VOLUME, x)));
-            }
-            &[(PREVIOUS, Hit::Previous), (TOGGLE, Hit::Toggle), (NEXT, Hit::Next)]
+    if let Some(player) = page.player() {
+        if player.seek.grow(8.0).contains(x, y) {
+            return Some(Hit::Seek(along(&player.seek, x)));
         }
-        _ if !key_ready => &[(PASTE_KEY, Hit::PasteKey), (GET_KEY, Hit::GetKey)],
+        if page == Page::Music && VOLUME.grow(10.0).contains(x, y) {
+            return Some(Hit::Volume(along(&VOLUME, x)));
+        }
+        return [
+            (player.previous, Hit::Previous),
+            (player.toggle, Hit::Toggle),
+            (player.next, Hit::Next),
+        ]
+        .into_iter()
+        .find_map(|(place, hit)| place.contains(x, y).then_some(hit));
+    }
+    if page == Page::Focus && !ready {
+        let preset = PRESETS.iter().find(|(place, _)| place.contains(x, y));
+        return preset.map(|(_, minutes)| Hit::Start(*minutes));
+    }
+    let buttons: &[(Rect, Hit)] = match page {
+        Page::Focus => &[(PAUSE_TIMER, Hit::PauseTimer), (CANCEL_TIMER, Hit::CancelTimer)],
+        _ if !ready => &[(PASTE_KEY, Hit::PasteKey), (GET_KEY, Hit::GetKey)],
         Page::Ask => &[
             (SEND, Hit::Send),
             (ASK_INPUT, Hit::Field),
@@ -166,6 +232,7 @@ pub fn hit(page: Page, key_ready: bool, x: f32, y: f32) -> Option<Hit> {
             (SOURCE_BOX, Hit::Field),
             (COPY_RESULT, Hit::CopyTranslation),
         ],
+        Page::Music | Page::Lyrics => &[],
     };
     buttons.iter().find(|(place, _)| place.contains(x, y)).map(|(_, hit)| *hit)
 }
@@ -194,10 +261,10 @@ mod tests {
 
     #[test]
     fn controls_hit_their_centers() {
-        assert_eq!(center(PREVIOUS), Some(Hit::Previous));
-        assert_eq!(center(TOGGLE), Some(Hit::Toggle));
-        assert_eq!(center(NEXT), Some(Hit::Next));
-        assert_eq!(center(SEEK), Some(Hit::Seek(0.5)));
+        assert_eq!(center(PLAYER.previous), Some(Hit::Previous));
+        assert_eq!(center(PLAYER.toggle), Some(Hit::Toggle));
+        assert_eq!(center(PLAYER.next), Some(Hit::Next));
+        assert_eq!(center(PLAYER.seek), Some(Hit::Seek(0.5)));
         assert_eq!(center(VOLUME), Some(Hit::Volume(0.5)));
     }
 
@@ -227,6 +294,23 @@ mod tests {
                 assert_eq!(on(page, dot(page, index)), Some(Hit::Page(index)));
             }
         }
+    }
+
+    #[test]
+    fn lyrics_page_controls_the_music() {
+        assert_eq!(on(Page::Lyrics, SMALL_PLAYER.next), Some(Hit::Next));
+        assert_eq!(on(Page::Lyrics, SMALL_PLAYER.seek), Some(Hit::Seek(0.5)));
+        assert_eq!(on(Page::Lyrics, LYRICS), None);
+    }
+
+    #[test]
+    fn focus_buttons_depend_on_the_timer() {
+        let at = |ready, rect: Rect| hit(Page::Focus, ready, rect.x + 5.0, rect.y + 5.0);
+        for (place, minutes) in PRESETS {
+            assert_eq!(at(false, place), Some(Hit::Start(minutes)));
+        }
+        assert_eq!(at(true, PAUSE_TIMER), Some(Hit::PauseTimer));
+        assert_eq!(at(true, CANCEL_TIMER), Some(Hit::CancelTimer));
     }
 
     #[test]

@@ -1,52 +1,26 @@
-use std::ffi::c_void;
-
 use windows::Data::Json::{JsonObject, JsonValue};
-use windows::Win32::Networking::WinHttp::*;
-use windows::core::{Error, HSTRING, PCWSTR, Result, w};
+use windows::core::{HSTRING, Result};
+
+use crate::http::{self, Server};
 
 const MODEL: &str = "gemini-flash-latest";
-const RESOLVE_MS: i32 = 10_000;
-const ANSWER_MS: i32 = 60_000;
-
-pub struct Server {
-    pub host: &'static str,
-    pub port: u16,
-    pub secure: bool,
-}
-
-const GOOGLE: Server =
-    Server { host: "generativelanguage.googleapis.com", port: 443, secure: true };
+const HOST: &str = "generativelanguage.googleapis.com";
 
 pub fn server() -> Server {
-    #[cfg(debug_assertions)]
-    if let Some(port) = std::env::var("INLET_TEST_PORT").ok().and_then(|port| port.parse().ok()) {
-        return Server { host: "127.0.0.1", port, secure: false };
-    }
-    GOOGLE
+    http::server(HOST)
 }
 
-struct Handle(*mut c_void);
-
-impl Handle {
-    fn new(raw: *mut c_void) -> Result<Self> {
-        if raw.is_null() { Err(Error::from_thread()) } else { Ok(Self(raw)) }
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = WinHttpCloseHandle(self.0);
-        }
-    }
+fn headers(key: &str) -> String {
+    format!("x-goog-api-key: {key}\r\nContent-Type: application/json\r\n")
 }
 
 pub fn check(server: &Server, key: &str) -> std::result::Result<(), String> {
     let mut reply = Vec::new();
-    let status = send(server, "GET", "/v1beta/models?pageSize=1", key, "", &mut |bytes| {
-        reply.extend_from_slice(bytes);
-    })
-    .map_err(|_| offline())?;
+    let status =
+        http::send(server, "GET", "/v1beta/models?pageSize=1", &headers(key), "", &mut |bytes| {
+            reply.extend_from_slice(bytes);
+        })
+        .map_err(|_| offline())?;
     if status == 200 { Ok(()) } else { Err(explain(status, &String::from_utf8_lossy(&reply))) }
 }
 
@@ -61,7 +35,7 @@ pub fn stream(
     let mut raw = Vec::new();
     let mut answered = false;
     let mut declined = false;
-    let status = send(server, "POST", &path, key, body, &mut |bytes| {
+    let status = http::send(server, "POST", &path, &headers(key), body, &mut |bytes| {
         if raw.len() < 8192 {
             raw.extend_from_slice(bytes);
         }
@@ -181,108 +155,16 @@ fn read_event(event: &str) -> Part {
     read().unwrap_or_default()
 }
 
-fn send(
-    server: &Server,
-    method: &str,
-    path: &str,
-    key: &str,
-    body: &str,
-    on_bytes: &mut dyn FnMut(&[u8]),
-) -> Result<u32> {
-    unsafe {
-        let session = Handle::new(WinHttpOpen(
-            w!("Inlet"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        ))?;
-        WinHttpSetTimeouts(session.0, RESOLVE_MS, RESOLVE_MS, RESOLVE_MS, ANSWER_MS)?;
-        let host = HSTRING::from(server.host);
-        let connection = Handle::new(WinHttpConnect(session.0, &host, server.port, 0))?;
-        let flags = if server.secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
-        let request = Handle::new(WinHttpOpenRequest(
-            connection.0,
-            &HSTRING::from(method),
-            &HSTRING::from(path),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            flags,
-        ))?;
-        let headers = format!("x-goog-api-key: {key}\r\nContent-Type: application/json\r\n");
-        let headers: Vec<u16> = headers.encode_utf16().collect();
-        WinHttpAddRequestHeaders(request.0, &headers, WINHTTP_ADDREQ_FLAG_ADD)?;
-        let length = body.len() as u32;
-        let content = (length > 0).then_some(body.as_ptr() as *const c_void);
-        WinHttpSendRequest(request.0, None, content, length, length, 0)?;
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
-
-        let (mut status, mut size) = (0u32, size_of::<u32>() as u32);
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some(&mut status as *mut _ as _),
-            &mut size,
-            std::ptr::null_mut(),
-        )?;
-        let mut buffer = [0u8; 4096];
-        loop {
-            let mut count = 0;
-            WinHttpReadData(request.0, buffer.as_mut_ptr() as _, buffer.len() as u32, &mut count)?;
-            if count == 0 {
-                return Ok(status);
-            }
-            on_bytes(&buffer[..count as usize]);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::thread::{self, JoinHandle};
+    use crate::http::tests::serve;
 
     fn event(text: &str) -> String {
         format!(
             "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":{}}}]}}}}]}}\r\n\r\n",
             quote(text)
         )
-    }
-
-    fn serve(status: &'static str, parts: Vec<Vec<u8>>) -> (Server, JoinHandle<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let seen = thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0; 4096];
-            loop {
-                let count = socket.read(&mut buffer).unwrap();
-                request.extend_from_slice(&buffer[..count]);
-                let text = String::from_utf8_lossy(&request).to_string();
-                if let Some((head, body)) = text.split_once("\r\n\r\n") {
-                    let wanted = head
-                        .lines()
-                        .find_map(|line| line.strip_prefix("Content-Length: "))
-                        .map_or(0, |length| length.parse::<usize>().unwrap());
-                    if body.len() >= wanted {
-                        break;
-                    }
-                }
-            }
-            write!(socket, "HTTP/1.1 {status}\r\nConnection: close\r\n\r\n").unwrap();
-            for part in parts {
-                socket.write_all(&part).unwrap();
-                socket.flush().unwrap();
-                thread::sleep(std::time::Duration::from_millis(20));
-            }
-            String::from_utf8_lossy(&request).to_string()
-        });
-        (Server { host: "127.0.0.1", port, secure: false }, seen)
     }
 
     #[test]

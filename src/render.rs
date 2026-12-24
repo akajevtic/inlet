@@ -14,12 +14,17 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::assistant::{Assistant, Key, LANGUAGES, Status, Turn, split_translation};
 use crate::editor::Editor;
-use crate::layout::{self, Hit, Page, Rect, mix};
+use crate::layout::{self, Hit, Page, Player, Rect, mix};
+use crate::lyrics::{Line, Lyrics, State};
 use crate::media::{Art, Snapshot, Track};
+use crate::timer::Timer;
 
 const CANVAS_WIDTH: f32 = layout::WIDEST.0 + 2.0 * layout::OVERSHOOT;
 const CANVAS_HEIGHT: f32 = layout::WIDEST.1 + layout::GAP + layout::OVERSHOOT;
 const DETACH: f32 = 0.25;
+const EMPTY_LINE: f32 = 19.0;
+const LINE_GAP: f32 = 5.0;
+const FADE: f32 = 26.0;
 const SELECTION: [f32; 3] = [0.2, 0.45, 0.95];
 const BOX: [f32; 3] = [0.085; 3];
 const WHITE: [f32; 3] = [1.0; 3];
@@ -39,6 +44,10 @@ pub struct Scene<'a> {
     pub assistant: &'a Assistant,
     pub typing: bool,
     pub caret_on: bool,
+    pub lyrics: &'a Lyrics,
+    pub line: f32,
+    pub timer: &'a Timer,
+    pub timer_label: Option<&'a str>,
 }
 
 struct Fonts {
@@ -49,6 +58,8 @@ struct Fonts {
     icon: IDWriteTextFormat,
     large_icon: IDWriteTextFormat,
     small_icon: IDWriteTextFormat,
+    lyric: IDWriteTextFormat,
+    clock: IDWriteTextFormat,
 }
 
 pub struct Surface {
@@ -210,29 +221,43 @@ impl Surface {
             let origin = (CANVAS_WIDTH - scene.page.size().0) / 2.0;
             let shown = ((scene.open - 0.45) / 0.5).clamp(0.0, 1.0);
             let track = scene.snapshot.track.as_ref();
-            let opacity = if scene.page == Page::Music {
-                scene.wide.max(scene.open).clamp(0.0, 1.0)
-            } else {
-                scene.wide.clamp(0.0, 1.0) * (1.0 - scene.open * 2.5).clamp(0.0, 1.0)
-            };
+            let closed = (1.0 - scene.open * 2.5).clamp(0.0, 1.0);
+            let wide = scene.wide.clamp(0.0, 1.0);
+            let stays =
+                |stays: bool| if stays { wide.max(scene.open.min(1.0)) } else { wide * closed };
 
-            if let Some(track) = track.filter(|_| opacity > 0.0) {
+            if let Some(track) = track {
+                let player = scene.page.player();
                 self.glow(track, body, (1.0 - scene.open) * scene.wide)?;
-                self.album(track, body, origin, scene, opacity)?;
-                self.bars(track, body, origin, scene, opacity);
+                self.album(track, body, origin, scene, stays(player.is_some()))?;
+                self.bars(track, body, origin, scene, stays(scene.page == Page::Music));
+            }
+            if let Some(label) = scene.timer_label.filter(|_| closed > 0.0) {
+                let middle = Rect { h: layout::IDLE.1, ..*body };
+                self.centered(label, &self.fonts.time, &middle, closed);
             }
             if shown > 0.0 {
                 self.target.SetTransform(&Matrix3x2::translation(origin, layout::GAP));
                 match (scene.page, track) {
                     (Page::Music, Some(track)) => {
                         self.header(shown)?;
-                        self.player(track, scene, shown)?;
+                        self.player(track, &layout::PLAYER, scene, shown)?;
+                        self.volume(scene, shown);
                     }
                     (Page::Music, None) => {
                         self.header(shown)?;
                         let middle = Rect::new(0.0, 60.0, scene.page.size().0, 80.0);
                         self.centered("Nothing playing", &self.fonts.body, &middle, 0.5 * shown);
                     }
+                    (Page::Lyrics, Some(track)) => {
+                        self.player(track, &layout::SMALL_PLAYER, scene, shown)?;
+                        self.lyrics(scene, shown)?;
+                    }
+                    (Page::Lyrics, None) => {
+                        let middle = Rect::new(0.0, 0.0, scene.page.size().0, 170.0);
+                        self.centered("Nothing playing", &self.fonts.body, &middle, 0.5 * shown);
+                    }
+                    (Page::Focus, _) => self.focus(scene, shown),
                     _ if !scene.assistant.ready() => self.key_setup(scene, shown),
                     (Page::Ask, _) => self.ask(scene, shown)?,
                     (Page::Translate, _) => self.translate(scene, shown)?,
@@ -241,6 +266,91 @@ impl Surface {
                 self.target.SetTransform(&Matrix3x2::identity());
             }
             Ok(())
+        }
+    }
+
+    unsafe fn lyrics(&self, scene: &Scene, shown: f32) -> Result<()> {
+        unsafe {
+            self.pill(&layout::LYRICS_RULE, WHITE, 0.12 * shown);
+            let area = layout::LYRICS;
+            let note = match &scene.lyrics.state {
+                State::Loading => "Looking for lyrics…",
+                State::Missing => "No synced lyrics for this song",
+                State::Failed => "The lyrics service did not answer",
+                State::Ready(lines) => return self.sung(lines, scene.line, &area, shown),
+            };
+            self.centered(note, &self.fonts.body, &area, 0.5 * shown);
+            Ok(())
+        }
+    }
+
+    unsafe fn sung(&self, lines: &[Line], current: f32, area: &Rect, shown: f32) -> Result<()> {
+        unsafe {
+            let base = current.floor() as isize;
+            let around = base - 6..=base + 7;
+            let mut rows = Vec::new();
+            let (mut top, mut middles) = (0.0, [0.0; 2]);
+            for index in around {
+                let text = usize::try_from(index).ok().and_then(|index| lines.get(index));
+                let row = match text {
+                    Some(line) => {
+                        Some(self.paragraph(&line.text, &self.fonts.lyric, area.w, 0.0, true)?)
+                    }
+                    None => None,
+                };
+                let height = match &row {
+                    Some(row) => measured(row)?.height,
+                    None => EMPTY_LINE,
+                };
+                if let Ok(slot) = usize::try_from(index - base)
+                    && slot < 2
+                {
+                    middles[slot] = top + height / 2.0;
+                }
+                rows.extend(row.map(|row| (index, row, top, height)));
+                top += height + LINE_GAP;
+            }
+            let middle = area.y + area.h / 2.0;
+            let shift = middle - mix(middles[0], middles[1], current - current.floor());
+            self.target.PushAxisAlignedClip(&bounds(area), D2D1_ANTIALIAS_MODE_ALIASED);
+            for (index, row, top, height) in rows {
+                let y = top + shift;
+                let near = 1.0 - (index as f32 - current).abs().min(1.0);
+                let edge = (area.h / 2.0 - (y + height / 2.0 - middle).abs()) / FADE;
+                let opacity = mix(0.3, 1.0, near) * edge.clamp(0.0, 1.0);
+                self.brush.SetColor(&color(WHITE, opacity * shown));
+                self.put(&row, area.x, y);
+            }
+            self.target.PopAxisAlignedClip();
+            Ok(())
+        }
+    }
+
+    unsafe fn focus(&self, scene: &Scene, shown: f32) {
+        unsafe {
+            if let Some((left, total)) = scene.timer.progress(Instant::now()) {
+                let running = matches!(scene.timer, Timer::Running { .. });
+                let label = scene.timer_label.unwrap_or_default();
+                let bright = if running { shown } else { 0.5 * shown };
+                self.centered(label, &self.fonts.clock, &layout::FOCUS_TIME, bright);
+                let part = 1.0 - left.as_secs_f32() / total.as_secs_f32();
+                self.slider(&layout::FOCUS_BAR, part, false, bright);
+                let pause = if running { "Pause" } else { "Resume" };
+                let hot = |hit| scene.hot == Some(hit);
+                self.button(pause, &layout::PAUSE_TIMER, hot(Hit::PauseTimer), shown);
+                self.button("Cancel", &layout::CANCEL_TIMER, hot(Hit::CancelTimer), shown);
+                return;
+            }
+            let (title, note) = match scene.timer_label {
+                Some(label) => (label, "Start another round?"),
+                None => ("Focus", "The time left stays in the notch, a sound marks the end"),
+            };
+            self.centered(title, &self.fonts.title, &layout::FOCUS_TITLE, shown);
+            self.centered(note, &self.fonts.body, &layout::FOCUS_NOTE, 0.5 * shown);
+            for (place, minutes) in &layout::PRESETS {
+                let hot = scene.hot == Some(Hit::Start(*minutes));
+                self.button(&format!("{minutes} min"), place, hot, shown);
+            }
         }
     }
 
@@ -507,8 +617,8 @@ impl Surface {
     ) -> Result<()> {
         unsafe {
             let small = Rect::new(body.x + 8.0, 5.0, 20.0, 20.0);
-            let large =
-                Rect { x: layout::ART.x + origin, y: layout::ART.y + layout::GAP, ..layout::ART };
+            let art = scene.page.player().unwrap_or(&layout::PLAYER).art;
+            let large = Rect { x: art.x + origin, y: art.y + layout::GAP, ..art };
             let place = small.mix(&large, scene.open);
             let radius = mix(5.0, 9.0, scene.open).max(0.0);
             let rounded =
@@ -535,7 +645,7 @@ impl Surface {
                     self.target.FillRoundedRectangle(&rounded, &self.brush);
                     let shown = ((scene.open - 0.45) / 0.5).clamp(0.0, 1.0);
                     let font = self.fonts.large_icon.clone();
-                    self.icon('\u{E8D6}', &font, &place, WHITE, 0.6 * shown);
+                    self.icon('\u{E8D6}', &font, &place, WHITE, 0.6 * shown * opacity);
                 }
             }
             Ok(())
@@ -654,21 +764,27 @@ impl Surface {
         }
     }
 
-    unsafe fn player(&self, track: &Track, scene: &Scene, shown: f32) -> Result<()> {
+    unsafe fn player(
+        &self,
+        track: &Track,
+        places: &Player,
+        scene: &Scene,
+        shown: f32,
+    ) -> Result<()> {
         unsafe {
-            self.text(&track.title, &self.fonts.title, &layout::TITLE, shown);
-            self.text(&track.artist, &self.fonts.body, &layout::ARTIST, 0.5 * shown);
+            self.text(&track.title, &self.fonts.title, &places.title, shown);
+            self.text(&track.artist, &self.fonts.body, &places.artist, 0.5 * shown);
 
             if let Some((position, duration)) = track.progress(Instant::now()) {
                 let part = scene.seeking.unwrap_or((position / duration) as f32);
                 let position = part as f64 * duration;
                 let hot = scene.seeking.is_some() || matches!(scene.hot, Some(Hit::Seek(_)));
-                self.slider(&layout::SEEK, part, hot, shown);
-                self.text(&layout::time_text(position), &self.fonts.time, &layout::ELAPSED, shown);
+                self.slider(&places.seek, part, hot, shown);
+                self.text(&layout::time_text(position), &self.fonts.time, &places.elapsed, shown);
                 self.aligned(
                     &format!("-{}", layout::time_text(duration - position)),
                     &self.fonts.time,
-                    &layout::REMAINING,
+                    &places.remaining,
                     shown,
                     DWRITE_TEXT_ALIGNMENT_TRAILING,
                 );
@@ -676,26 +792,26 @@ impl Surface {
 
             let dim = |allowed: bool| if allowed { shown } else { 0.25 * shown };
             for (place, hit, allowed) in [
-                (&layout::PREVIOUS, Hit::Previous, track.can_previous),
-                (&layout::TOGGLE, Hit::Toggle, true),
-                (&layout::NEXT, Hit::Next, track.can_next),
+                (&places.previous, Hit::Previous, track.can_previous),
+                (&places.toggle, Hit::Toggle, true),
+                (&places.next, Hit::Next, track.can_next),
             ] {
                 if allowed && scene.hot == Some(hit) {
                     self.pill(place, WHITE, 0.14 * shown);
                 }
             }
-            let middle = layout::TOGGLE.y + layout::TOGGLE.h / 2.0;
+            let middle = places.toggle.y + places.toggle.h / 2.0;
             let center = |place: &Rect| place.x + place.w / 2.0;
             self.brush.SetColor(&color(WHITE, dim(track.can_previous)));
             for (at, width) in [(0.0, -7.5), (8.0, -7.5)] {
-                self.triangle(center(&layout::PREVIOUS) + at, middle, width, 10.0)?;
+                self.triangle(center(&places.previous) + at, middle, width, 10.0)?;
             }
             self.brush.SetColor(&color(WHITE, dim(track.can_next)));
             for (at, width) in [(0.0, 7.5), (-8.0, 7.5)] {
-                self.triangle(center(&layout::NEXT) + at, middle, width, 10.0)?;
+                self.triangle(center(&places.next) + at, middle, width, 10.0)?;
             }
             self.brush.SetColor(&color(WHITE, shown));
-            let at = center(&layout::TOGGLE);
+            let at = center(&places.toggle);
             if track.playing {
                 for x in [at - 5.0, at + 1.2] {
                     self.pill(&Rect::new(x, middle - 7.0, 3.8, 14.0), WHITE, shown);
@@ -703,13 +819,17 @@ impl Surface {
             } else {
                 self.triangle(at - 4.5, middle, 11.0, 14.0)?;
             }
+            Ok(())
+        }
+    }
 
+    unsafe fn volume(&self, scene: &Scene, shown: f32) {
+        unsafe {
             let volume = scene.snapshot.volume;
             let glyph = if volume <= 0.0 { '\u{E74F}' } else { '\u{E767}' };
             self.icon(glyph, &self.fonts.icon, &layout::VOLUME_ICON, WHITE, 0.7 * shown);
             let hot = matches!(scene.hot, Some(Hit::Volume(_)));
             self.slider(&layout::VOLUME, volume, hot, shown);
-            Ok(())
         }
     }
 
@@ -824,6 +944,8 @@ impl Fonts {
                 icon: make(&icons, DWRITE_FONT_WEIGHT_NORMAL, 14.0, middle)?,
                 large_icon: make(&icons, DWRITE_FONT_WEIGHT_NORMAL, 24.0, middle)?,
                 small_icon: make(&icons, DWRITE_FONT_WEIGHT_NORMAL, 9.0, middle)?,
+                lyric: make(&text, DWRITE_FONT_WEIGHT_BOLD, 14.0, left)?,
+                clock: make(&text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 38.0, middle)?,
                 factory,
             })
         }

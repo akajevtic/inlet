@@ -31,3 +31,17 @@ Same method, with the floating shape and the Ask and Translate pages.
 | Focus | kept on hover and clicks, returned after `Esc` |
 
 Ask and Translate were tested against a local stand-in server, and the real service was only asked to refuse an invalid key. Memory during a real request is not measured.
+
+## After phase 3
+
+Same method, with the lyrics and focus pages.
+
+| | Result |
+|---|---|
+| Memory collapsed | 5.9 to 9.1 MB |
+| Memory expanded | 7.3 MB |
+| Memory after a real lyrics request | 8.4 MB |
+| Delay, median and worst | 65 ms, 84 ms |
+| Focus | kept on hover and clicks |
+
+The timer was watched to its end on the real window with shortened minutes. `cargo test -- --ignored` also asks the real lyrics service.
