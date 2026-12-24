@@ -2,14 +2,18 @@
 
 mod assistant;
 mod clipboard;
+mod drag;
 mod editor;
+mod files;
 mod gemini;
+mod history;
 mod hover;
 mod http;
 mod layout;
 mod lyrics;
 mod media;
 mod motion;
+mod picture;
 mod render;
 mod timer;
 mod tray;
@@ -26,8 +30,8 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
@@ -40,6 +44,8 @@ use windows::core::{BOOL, Result, w};
 
 use assistant::{Assistant, Key, WM_ASSISTANT, split_translation};
 use editor::{Editor, Move};
+use files::{Files, Look, WM_FILES};
+use history::{History, WM_CLIPBOARD};
 use hover::Hover;
 use layout::{Hit, Page};
 use lyrics::{Lyrics, WM_LYRICS};
@@ -60,6 +66,7 @@ const BLINK_MS: u128 = 530;
 const PAGE_TURN_MS: u128 = 220;
 const WHEEL_STEP: f32 = 36.0;
 const LONGEST_GLIDE: f32 = 4.0;
+const CATCH_MS: u128 = 120;
 const KEY_PAGE: windows::core::PCWSTR = w!("https://aistudio.google.com/apikey");
 
 thread_local! {
@@ -89,8 +96,33 @@ pub fn forget_key() {
     });
 }
 
+pub fn files_arrive(at: POINT) -> bool {
+    with_app(|app| app.offer(at)).unwrap_or(false)
+}
+
+pub fn files_leave() {
+    with_app(|app| {
+        app.dropping = None;
+        app.dirty = true;
+    });
+}
+
+pub fn files_dropped(at: POINT, paths: &[String]) {
+    with_app(|app| app.take_files(at, paths));
+}
+
 struct App {
     hwnd: HWND,
+    files: Files,
+    history: History,
+    scroll: f32,
+    dropping: Option<Page>,
+    lifted: Option<(usize, POINT)>,
+    carrying_out: bool,
+    carried_since: Option<Instant>,
+    pressed_outside: bool,
+    was_down: bool,
+    through: bool,
     assistant: Assistant,
     page: Page,
     reach: (f32, f32),
@@ -137,8 +169,20 @@ impl App {
         height.set_target(Page::Music.size().1);
         width.finish();
         height.finish();
+        let preview =
+            [layout::PREVIEW.0, layout::PREVIEW.1].map(|side| (side * scale).ceil() as u32);
         Ok(Self {
             hwnd,
+            files: Files::new(hwnd),
+            history: History::new(hwnd, preview.into()),
+            scroll: 0.0,
+            dropping: None,
+            lifted: None,
+            carrying_out: false,
+            carried_since: None,
+            pressed_outside: false,
+            was_down: false,
+            through: true,
             assistant: Assistant::new(hwnd),
             page: Page::Music,
             reach: Page::Music.size(),
@@ -218,7 +262,8 @@ impl App {
             Page::Focus => self.timer.is_counting(),
             _ => self.assistant.ready(),
         };
-        layout::hit(self.page, ready, x, y).filter(|hit| self.allowed(*hit))
+        let item = || self.page.grid()?.index(self.scroll, x, y).map(Hit::Item);
+        layout::hit(self.page, ready, x, y).or_else(item).filter(|hit| self.allowed(*hit))
     }
 
     fn allowed(&self, hit: Hit) -> bool {
@@ -228,8 +273,104 @@ impl App {
             Hit::Next => track.is_some_and(|track| track.can_next),
             Hit::Seek(_) => track.is_some_and(|track| track.can_seek),
             Hit::Toggle | Hit::Volume(_) => track.is_some(),
+            Hit::Item(index) => index < self.item_count(),
+            Hit::Clear => self.item_count() > 0,
             _ => true,
         }
+    }
+
+    fn item_count(&self) -> usize {
+        match self.page {
+            Page::Clipboard => self.history.clips.len(),
+            page => self.files.list(page).len(),
+        }
+    }
+
+    fn scroll_room(&self) -> f32 {
+        self.page.grid().map_or(0.0, |grid| grid.room(self.item_count()))
+    }
+
+    fn list_changed(&mut self) {
+        self.scroll = self.scroll.min(self.scroll_room());
+        if self.is_open() && matches!(self.page, Page::Shelf | Page::Launch) {
+            self.files.show(self.page, (layout::ICON * self.scale).round() as u32);
+        }
+        self.dirty = true;
+    }
+
+    fn offer(&mut self, at: POINT) -> bool {
+        if self.carrying_out {
+            return false;
+        }
+        if !self.is_open() {
+            self.hover.hold_open();
+            self.set_open(true);
+        }
+        if self.dropping.is_none() {
+            self.turn_to(Page::Shelf);
+        }
+        let zone = Some(layout::drop_zone(self.local(at).0));
+        self.dirty |= zone != self.dropping;
+        self.dropping = zone;
+        true
+    }
+
+    fn take_files(&mut self, at: POINT, paths: &[String]) {
+        let page = layout::drop_zone(self.local(at).0);
+        self.dropping = None;
+        self.files.add(page, paths);
+        self.turn_to(page);
+    }
+
+    fn lift(&mut self, at: POINT) -> Option<String> {
+        let (index, from) = self.lifted?;
+        let limit = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+        let moved = (at.x - from.x).abs() > limit.0 || (at.y - from.y).abs() > limit.1;
+        if !moved || self.page != Page::Shelf {
+            return None;
+        }
+        self.lifted = None;
+        let item = self.files.list(self.page).get(index)?;
+        if !matches!(item.look, Look::Ready(_)) {
+            return None;
+        }
+        self.carrying_out = true;
+        Some(item.path.clone())
+    }
+
+    fn put_down(&mut self) {
+        self.carrying_out = false;
+        self.dirty = true;
+    }
+
+    fn remove(&mut self, at: POINT) {
+        if let Some(Hit::Item(index)) = self.hit(at).filter(|_| self.is_open())
+            && matches!(self.page, Page::Shelf | Page::Launch)
+        {
+            self.lifted = None;
+            self.files.remove(self.page, index);
+            self.list_changed();
+        }
+    }
+
+    fn watch_for_files(&mut self, inside: bool) {
+        let down = button_down();
+        if down && !self.was_down {
+            self.pressed_outside = !inside;
+        }
+        self.was_down = down;
+        if !down && self.dropping.take().is_some() {
+            self.dirty = true;
+        }
+        if self.is_open() {
+            return;
+        }
+        if !(down && inside && self.pressed_outside) {
+            self.carried_since = None;
+            return self.let_through(true);
+        }
+        let since = *self.carried_since.get_or_insert_with(Instant::now);
+        self.let_through(since.elapsed().as_millis() < CATCH_MS);
     }
 
     fn turn_to(&mut self, page: Page) {
@@ -243,6 +384,9 @@ impl App {
         if page.field().is_none() {
             self.stop_typing();
         }
+        self.scroll = 0.0;
+        self.history.copied = false;
+        self.list_changed();
         self.lyrics.retry();
         self.follow_lyrics();
     }
@@ -406,7 +550,10 @@ impl App {
                 let height = self.surface.text_height(text, layout::RESULT_TEXT.w);
                 (&mut self.assistant.translation_scroll, height - layout::RESULT_TEXT.h)
             }
-            _ => (&mut self.assistant.scroll, 0.0),
+            _ => {
+                let room = self.scroll_room();
+                (&mut self.scroll, room)
+            }
         };
         if room > 0.0 {
             *scroll = (*scroll + change).clamp(0.0, room);
@@ -444,7 +591,8 @@ impl App {
             self.typing = false;
             self.dirty = true;
         }
-        let held = self.drag.is_some() || self.selecting || self.typing;
+        self.watch_for_files(self.covers(at));
+        let held = self.drag.is_some() || self.selecting || self.typing || self.lifted.is_some();
         let pressed = held || (!self.is_open() && button_down());
         if let Some(open) = self.hover.update(now_ms, self.covers(at), (at.x, at.y), pressed) {
             self.set_open(open);
@@ -457,7 +605,7 @@ impl App {
             }
         }
         if self.is_open() && self.drag.is_none() {
-            let hot = self.hit(at);
+            let hot = self.hit(at).filter(|_| self.dropping.is_none());
             if hot != self.hot {
                 self.dirty = true;
             }
@@ -509,6 +657,10 @@ impl App {
             line: self.line.value(),
             timer: &self.timer,
             timer_label: self.timer_label.as_deref(),
+            files: &self.files,
+            history: &self.history,
+            scroll: self.scroll,
+            dropping: self.dropping,
         };
         if self.surface.present(self.hwnd, self.center, self.top, &scene).is_err()
             && let Ok(surface) = Surface::new(self.scale)
@@ -583,7 +735,20 @@ impl App {
             self.media.send(Command::ReadVolume);
             self.turn_to(if finished { Page::Focus } else { self.page });
         }
-        let through = if open { WINDOW_EX_STYLE(0) } else { WS_EX_TRANSPARENT };
+        self.lifted = None;
+        self.dropping = None;
+        if !open {
+            self.files.forget_looks();
+        }
+        self.let_through(!open);
+    }
+
+    fn let_through(&mut self, through: bool) {
+        if through == self.through {
+            return;
+        }
+        self.through = through;
+        let through = if through { WS_EX_TRANSPARENT } else { WINDOW_EX_STYLE(0) };
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, (STYLE | through).0 as isize);
         }
@@ -653,6 +818,23 @@ impl App {
             }
             Hit::PauseTimer => self.timer.toggle(Instant::now()),
             Hit::CancelTimer => self.timer = Timer::Idle,
+            Hit::Item(index) if self.page == Page::Clipboard => {
+                self.history.copy(index);
+                self.scroll = 0.0;
+            }
+            Hit::Item(index) => {
+                self.lifted = Some((index, at));
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
+            Hit::Clear => {
+                match self.page {
+                    Page::Clipboard => self.history.clips.clear(),
+                    page => self.files.clear(page),
+                }
+                self.list_changed();
+            }
             Hit::GetKey => unsafe {
                 ShellExecuteW(None, w!("open"), KEY_PAGE, None, None, SW_SHOWNORMAL);
             },
@@ -691,8 +873,15 @@ impl App {
         self.dirty = true;
     }
 
-    fn release(&mut self) {
+    fn release(&mut self, at: POINT) {
         self.selecting = false;
+        if let Some((index, _)) = self.lifted.take()
+            && self.hit(at) == Some(Hit::Item(index))
+        {
+            files::open(self.files.list(self.page)[index].path.clone());
+            self.hover.dismiss();
+            self.set_open(false);
+        }
         if let Some(Hit::Seek(part)) = self.drag.take()
             && let Some(track) = &mut self.snapshot.track
             && let Some((_, duration)) = track.progress(Instant::now())
@@ -786,6 +975,7 @@ extern "system" fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPAR
             if wparam.0 == REDRAW {
                 with_app(|app| app.dirty = true);
             }
+            with_app(|app| app.carrying_out && app.frame());
         }
         WM_MEDIA => {
             with_app(App::refresh);
@@ -796,10 +986,22 @@ extern "system" fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPAR
         }
         WM_MOUSEMOVE => {
             let at = at();
-            with_app(|app| app.slide(at));
+            let lifted = with_app(|app| {
+                app.slide(at);
+                app.lift(at)
+            });
+            if let Some(path) = lifted.flatten() {
+                let _ = drag::carry_out(hwnd, &path);
+                with_app(App::put_down);
+            }
+        }
+        WM_RBUTTONUP => {
+            let at = at();
+            with_app(|app| app.remove(at));
         }
         WM_LBUTTONUP => {
-            with_app(App::release);
+            let at = at();
+            with_app(|app| app.release(at));
             unsafe {
                 let _ = ReleaseCapture();
             }
@@ -808,6 +1010,7 @@ extern "system" fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPAR
             with_app(|app| {
                 app.drag = None;
                 app.selecting = false;
+                app.lifted = None;
             });
         }
         WM_ASSISTANT => {
@@ -819,6 +1022,21 @@ extern "system" fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPAR
         WM_LYRICS => {
             with_app(|app| {
                 app.lyrics.receive();
+                app.dirty = true;
+            });
+        }
+        WM_CLIPBOARDUPDATE => {
+            with_app(|app| app.history.changed());
+        }
+        WM_CLIPBOARD => {
+            with_app(|app| {
+                app.history.receive();
+                app.list_changed();
+            });
+        }
+        WM_FILES => {
+            with_app(|app| {
+                app.files.receive();
                 app.dirty = true;
             });
         }
@@ -857,7 +1075,7 @@ fn main() -> Result<()> {
             return Ok(());
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        OleInitialize(None)?;
 
         let instance = GetModuleHandleW(None)?.into();
         RegisterClassW(&WNDCLASSW {
@@ -883,6 +1101,7 @@ fn main() -> Result<()> {
         )?;
         let app = App::new(hwnd)?;
         APP.with(|slot| *slot.borrow_mut() = Some(app));
+        let _ = drag::accept(hwnd);
         let _tray = tray::Tray::new()?;
 
         let mut message = MSG::default();

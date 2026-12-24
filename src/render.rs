@@ -14,9 +14,12 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::assistant::{Assistant, Key, LANGUAGES, Status, Turn, split_translation};
 use crate::editor::Editor;
+use crate::files::{Files, Look, MOST};
+use crate::history::{Content, History};
 use crate::layout::{self, Hit, Page, Player, Rect, mix};
 use crate::lyrics::{Line, Lyrics, State};
 use crate::media::{Art, Snapshot, Track};
+use crate::picture::Picture;
 use crate::timer::Timer;
 
 const CANVAS_WIDTH: f32 = layout::WIDEST.0 + 2.0 * layout::OVERSHOOT;
@@ -28,6 +31,7 @@ const FADE: f32 = 26.0;
 const SELECTION: [f32; 3] = [0.2, 0.45, 0.95];
 const BOX: [f32; 3] = [0.085; 3];
 const WHITE: [f32; 3] = [1.0; 3];
+const CLIP_LETTERS: usize = 160;
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS: [&str; 12] =
     ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -48,12 +52,17 @@ pub struct Scene<'a> {
     pub line: f32,
     pub timer: &'a Timer,
     pub timer_label: Option<&'a str>,
+    pub files: &'a Files,
+    pub history: &'a History,
+    pub scroll: f32,
+    pub dropping: Option<Page>,
 }
 
 struct Fonts {
     factory: IDWriteFactory,
     title: IDWriteTextFormat,
     body: IDWriteTextFormat,
+    small: IDWriteTextFormat,
     time: IDWriteTextFormat,
     icon: IDWriteTextFormat,
     large_icon: IDWriteTextFormat,
@@ -65,7 +74,7 @@ struct Fonts {
 pub struct Surface {
     scale: f32,
     dc: HDC,
-    bitmap: HBITMAP,
+    memory: HBITMAP,
     factory: ID2D1Factory,
     target: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
@@ -77,7 +86,7 @@ impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {
             let _ = DeleteDC(self.dc);
-            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteObject(self.memory.into());
         }
     }
 }
@@ -100,8 +109,8 @@ impl Surface {
             };
             let dc = CreateCompatibleDC(None);
             let mut bits = std::ptr::null_mut();
-            let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
-            SelectObject(dc, bitmap.into());
+            let memory = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            SelectObject(dc, memory.into());
 
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
@@ -117,7 +126,7 @@ impl Surface {
             target.BindDC(dc, &RECT { left: 0, top: 0, right: width, bottom: height })?;
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = target.CreateSolidColorBrush(&color(WHITE, 1.0), None)?;
-            Ok(Self { scale, dc, bitmap, factory, target, brush, fonts: Fonts::new()?, art: None })
+            Ok(Self { scale, dc, memory, factory, target, brush, fonts: Fonts::new()?, art: None })
         }
     }
 
@@ -239,6 +248,7 @@ impl Surface {
             if shown > 0.0 {
                 self.target.SetTransform(&Matrix3x2::translation(origin, layout::GAP));
                 match (scene.page, track) {
+                    _ if scene.dropping.is_some() => self.drop_zones(scene, shown),
                     (Page::Music, Some(track)) => {
                         self.header(shown)?;
                         self.player(track, &layout::PLAYER, scene, shown)?;
@@ -257,6 +267,8 @@ impl Surface {
                         let middle = Rect::new(0.0, 0.0, scene.page.size().0, 170.0);
                         self.centered("Nothing playing", &self.fonts.body, &middle, 0.5 * shown);
                     }
+                    (Page::Shelf | Page::Launch, _) => self.tiles(scene, shown)?,
+                    (Page::Clipboard, _) => self.clips(scene, shown)?,
                     (Page::Focus, _) => self.focus(scene, shown),
                     _ if !scene.assistant.ready() => self.key_setup(scene, shown),
                     (Page::Ask, _) => self.ask(scene, shown)?,
@@ -351,6 +363,134 @@ impl Surface {
                 let hot = scene.hot == Some(Hit::Start(*minutes));
                 self.button(&format!("{minutes} min"), place, hot, shown);
             }
+        }
+    }
+
+    unsafe fn drop_zones(&self, scene: &Scene, shown: f32) {
+        for ((place, page), (glyph, title)) in
+            layout::DROP_ZONES.iter().zip([('\u{E8B7}', "Shelf"), ('\u{E945}', "Quick launch")])
+        {
+            let chosen = scene.dropping == Some(*page);
+            let opacity = if chosen { shown } else { 0.5 * shown };
+            let icon = Rect { y: place.y + 34.0, h: 40.0, ..*place };
+            let label = Rect { y: icon.y + icon.h, h: 24.0, ..*place };
+            unsafe {
+                self.rounded(place, 16.0, if chosen { [0.2; 3] } else { BOX }, shown);
+                self.icon(glyph, &self.fonts.large_icon, &icon, WHITE, opacity);
+                self.centered(title, &self.fonts.title, &label, opacity);
+            }
+        }
+    }
+
+    unsafe fn list_header(&self, title: &str, note: &str, scene: &Scene, shown: f32) {
+        unsafe {
+            self.text(title, &self.fonts.title, &layout::LIST_TITLE, shown);
+            self.centered(note, &self.fonts.body, &layout::LIST_NOTE, 0.45 * shown);
+            if scene.page != Page::Launch {
+                self.button("Clear all", &layout::CLEAR, scene.hot == Some(Hit::Clear), shown);
+            }
+        }
+    }
+
+    unsafe fn tiles(&self, scene: &Scene, shown: f32) -> Result<()> {
+        unsafe {
+            let items = scene.files.list(scene.page);
+            let (title, note, empty) = match scene.page {
+                Page::Launch => (
+                    "Quick launch",
+                    "Click opens · Right click removes",
+                    "Drag apps and folders here",
+                ),
+                _ => ("Shelf", "Drag out to copy · Right click removes", "Drag files here"),
+            };
+            if items.is_empty() {
+                self.centered(title, &self.fonts.title, &layout::EMPTY_TITLE, shown);
+                self.centered(empty, &self.fonts.body, &layout::EMPTY_NOTE, 0.5 * shown);
+                return Ok(());
+            }
+            let full = format!("Full, {MOST} is the most it holds");
+            let note = if items.len() < MOST { note } else { &full };
+            self.list_header(title, note, scene, shown);
+            self.target
+                .PushAxisAlignedClip(&bounds(&layout::LIST), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            for (index, item) in items.iter().enumerate() {
+                let place = layout::TILES.place(index, scene.scroll);
+                if !in_list(&place) {
+                    continue;
+                }
+                if scene.hot == Some(Hit::Item(index)) {
+                    self.rounded(&place.grow(-1.0), 10.0, [0.2; 3], shown);
+                }
+                let side = layout::ICON;
+                let icon = Rect::new(place.x + (place.w - side) / 2.0, place.y + 6.0, side, side);
+                let name = Rect::new(place.x + 4.0, place.y + 40.0, place.w - 8.0, 18.0);
+                let mut opacity = shown;
+                match &item.look {
+                    Look::Ready(picture) => self.picture(picture, &icon, shown)?,
+                    Look::Missing => {
+                        opacity *= 0.4;
+                        self.icon('\u{E9CE}', &self.fonts.large_icon, &icon, WHITE, opacity);
+                    }
+                    Look::Unknown | Look::Loading => {}
+                }
+                self.centered(&item.name, &self.fonts.small, &name, opacity);
+            }
+            self.target.PopAxisAlignedClip();
+            Ok(())
+        }
+    }
+
+    unsafe fn clips(&self, scene: &Scene, shown: f32) -> Result<()> {
+        unsafe {
+            let clips = &scene.history.clips;
+            if clips.is_empty() {
+                let note = "Texts and images you copy will show up here";
+                self.centered("Clipboard", &self.fonts.title, &layout::EMPTY_TITLE, shown);
+                self.centered(note, &self.fonts.body, &layout::EMPTY_NOTE, 0.5 * shown);
+                return Ok(());
+            }
+            let note = if scene.history.copied { "Copied" } else { "Click to copy again" };
+            self.list_header("Clipboard", note, scene, shown);
+            self.target
+                .PushAxisAlignedClip(&bounds(&layout::LIST), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            for (index, clip) in clips.iter().enumerate() {
+                let place = layout::CARDS.place(index, scene.scroll);
+                if !in_list(&place) {
+                    continue;
+                }
+                let card = place.grow(-3.0);
+                let tint = if scene.hot == Some(Hit::Item(index)) { [0.2; 3] } else { [0.11; 3] };
+                self.rounded(&card, 10.0, tint, shown);
+                let inside = card.grow(-6.0);
+                if let Some(preview) = &clip.preview {
+                    let (w, h) = (preview.width as f32, preview.height as f32);
+                    let zoom = (inside.w / w).min(inside.h / h).min(1.0 / self.scale);
+                    let (w, h) = (w * zoom, h * zoom);
+                    let (x, y) = (inside.x + (inside.w - w) / 2.0, inside.y + (inside.h - h) / 2.0);
+                    self.picture(preview, &Rect::new(x, y, w, h), shown)?;
+                }
+                if let Content::Text(text) = &clip.content {
+                    let start: String = text.trim_start().chars().take(CLIP_LETTERS).collect();
+                    let text = self.paragraph(&start, &self.fonts.small, inside.w, 0.0, true)?;
+                    let rows = Rect { y: inside.y - 1.0, h: inside.h + 2.0, ..inside };
+                    self.target
+                        .PushAxisAlignedClip(&bounds(&rows), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    self.brush.SetColor(&color(WHITE, 0.9 * shown));
+                    self.put(&text, rows.x, rows.y);
+                    self.target.PopAxisAlignedClip();
+                }
+            }
+            self.target.PopAxisAlignedClip();
+            Ok(())
+        }
+    }
+
+    unsafe fn picture(&self, picture: &Picture, place: &Rect, opacity: f32) -> Result<()> {
+        unsafe {
+            let bitmap = self.bitmap(picture.width, picture.height, &picture.pixels)?;
+            let smooth = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+            self.target.DrawBitmap(&bitmap, Some(&bounds(place)), opacity, smooth, None);
+            Ok(())
         }
     }
 
@@ -654,10 +794,17 @@ impl Surface {
 
     unsafe fn upload(&self, art: &Art) -> Result<ID2D1BitmapBrush> {
         unsafe {
-            let bitmap = self.target.CreateBitmap(
-                D2D_SIZE_U { width: art.size, height: art.size },
-                Some(art.pixels.as_ptr() as _),
-                art.size * 4,
+            let bitmap = self.bitmap(art.size, art.size, &art.pixels)?;
+            self.target.CreateBitmapBrush(&bitmap, None, None)
+        }
+    }
+
+    unsafe fn bitmap(&self, width: u32, height: u32, pixels: &[u8]) -> Result<ID2D1Bitmap> {
+        unsafe {
+            self.target.CreateBitmap(
+                D2D_SIZE_U { width, height },
+                Some(pixels.as_ptr() as _),
+                width * 4,
                 &D2D1_BITMAP_PROPERTIES {
                     pixelFormat: D2D1_PIXEL_FORMAT {
                         format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -666,8 +813,7 @@ impl Surface {
                     dpiX: 96.0,
                     dpiY: 96.0,
                 },
-            )?;
-            self.target.CreateBitmapBrush(&bitmap, None, None)
+            )
         }
     }
 
@@ -940,6 +1086,7 @@ impl Fonts {
             Ok(Self {
                 title: make(&text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0, left)?,
                 body: make(&text, DWRITE_FONT_WEIGHT_NORMAL, 12.0, left)?,
+                small: make(&text, DWRITE_FONT_WEIGHT_NORMAL, 11.0, left)?,
                 time: make(&text, DWRITE_FONT_WEIGHT_NORMAL, 13.0, left)?,
                 icon: make(&icons, DWRITE_FONT_WEIGHT_NORMAL, 14.0, middle)?,
                 large_icon: make(&icons, DWRITE_FONT_WEIGHT_NORMAL, 24.0, middle)?,
@@ -982,6 +1129,10 @@ unsafe fn measured(text: &IDWriteTextLayout) -> Result<DWRITE_TEXT_METRICS> {
     let mut size = DWRITE_TEXT_METRICS::default();
     unsafe { text.GetMetrics(&mut size)? };
     Ok(size)
+}
+
+fn in_list(place: &Rect) -> bool {
+    place.y < layout::LIST.y + layout::LIST.h && place.y + place.h > layout::LIST.y
 }
 
 fn color(rgb: [f32; 3], a: f32) -> D2D1_COLOR_F {

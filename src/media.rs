@@ -11,21 +11,18 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
-    WICDecodeMetadataCacheOnDemand, WICRect,
-};
+use windows::Win32::Graphics::Imaging::{WICDecodeMetadataCacheOnDemand, WICRect};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-    IStream,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, IStream,
 };
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::WinRT::CreateStreamOverRandomAccessStream;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::Result;
+
+use crate::picture;
 
 pub const WM_MEDIA: u32 = WM_APP + 1;
 const FAVORITE_PLAYER: &str = "deezer";
@@ -367,16 +364,14 @@ fn endpoint() -> Result<IAudioEndpointVolume> {
 
 unsafe fn decode(stream: &IStream, size: u32) -> Result<Art> {
     unsafe {
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let factory = picture::factory()?;
         let decoder = factory.CreateDecoderFromStream(
             stream,
             std::ptr::null(),
             WICDecodeMetadataCacheOnDemand,
         )?;
         let frame = decoder.GetFrame(0)?;
-        let (mut width, mut height) = (0, 0);
-        frame.GetSize(&mut width, &mut height)?;
+        let (width, height) = picture::size(&frame)?;
         let side = width.min(height);
         let square = WICRect {
             X: ((width - side) / 2) as i32,
@@ -386,19 +381,7 @@ unsafe fn decode(stream: &IStream, size: u32) -> Result<Art> {
         };
         let clipper = factory.CreateBitmapClipper()?;
         clipper.Initialize(&frame, &square)?;
-        let scaler = factory.CreateBitmapScaler()?;
-        scaler.Initialize(&clipper, size, size, WICBitmapInterpolationModeFant)?;
-        let converter = factory.CreateFormatConverter()?;
-        converter.Initialize(
-            &scaler,
-            &GUID_WICPixelFormat32bppPBGRA,
-            WICBitmapDitherTypeNone,
-            None,
-            0.0,
-            WICBitmapPaletteTypeCustom,
-        )?;
-        let mut pixels = vec![0; (size * size * 4) as usize];
-        converter.CopyPixels(std::ptr::null(), size * 4, &mut pixels)?;
+        let pixels = picture::scaled(&factory, &clipper, (size, size))?.pixels;
         Ok(Art { size, accent: accent(&pixels), pixels })
     }
 }

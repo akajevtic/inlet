@@ -45,3 +45,21 @@ Same method, with the lyrics and focus pages.
 | Focus | kept on hover and clicks |
 
 The timer was watched to its end on the real window with shortened minutes. `cargo test -- --ignored` also asks the real lyrics service.
+
+## After phase 4
+
+Same method, with the shelf, clipboard and quick launch pages.
+
+| | Result |
+|---|---|
+| Memory collapsed | 5.9 to 8.7 MB |
+| Memory expanded | 8.1 MB |
+| Memory with twelve files on the shelf | 9.3 MB |
+| Memory after visiting every new page, collapsed again | 9.3 MB |
+| Delay, median and worst | 70 ms, 84 ms |
+| Closing | done after 183 to 203 ms |
+| Focus | kept on hover and clicks |
+
+Dragging was tested on the real window with File Explorer in both directions. The originals stayed in place. Memory with many copied images is not measured, their limit is 32 MB.
+
+The clipboard test moves its process to a separate window station, so it never touches the real clipboard. Run it alone with `cargo test -- --ignored private_clipboard`.

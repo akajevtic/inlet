@@ -8,9 +8,15 @@ use windows::Win32::Security::Cryptography::{
 };
 use windows::core::PCWSTR;
 
-fn path() -> Result<PathBuf> {
+pub fn place(name: &str) -> Result<PathBuf> {
     let folder = env::var_os("LOCALAPPDATA").ok_or_else(|| Error::other("no user folder"))?;
-    Ok(PathBuf::from(folder).join("Inlet").join("gemini.key"))
+    let folder = PathBuf::from(folder).join("Inlet");
+    fs::create_dir_all(&folder)?;
+    Ok(folder.join(name))
+}
+
+fn path() -> Result<PathBuf> {
+    place("gemini.key")
 }
 
 pub fn load() -> Option<String> {
@@ -18,11 +24,7 @@ pub fn load() -> Option<String> {
 }
 
 pub fn save(key: &str) -> Result<()> {
-    let path = path()?;
-    if let Some(folder) = path.parent() {
-        fs::create_dir_all(folder)?;
-    }
-    fs::write(path, seal(key.as_bytes())?)
+    fs::write(path()?, seal(key.as_bytes())?)
 }
 
 pub fn remove() -> Result<()> {

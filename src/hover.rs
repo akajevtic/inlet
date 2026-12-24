@@ -15,6 +15,10 @@ impl Hover {
         *self = Self { dismissed: true, ..Self::default() };
     }
 
+    pub fn hold_open(&mut self) {
+        *self = Self { open: true, ..Self::default() };
+    }
+
     pub fn update(
         &mut self,
         now_ms: u64,
@@ -117,6 +121,16 @@ mod tests {
         hover.update(1000, false, (0, 0), false);
         hover.update(1100, true, (0, 0), false);
         assert_eq!(hover.update(1150, true, (0, 0), false), Some(true));
+    }
+
+    #[test]
+    fn opened_by_a_dragged_file_closes_when_it_leaves() {
+        let mut hover = Hover::default();
+        hover.dismiss();
+        hover.hold_open();
+        assert_eq!(hover.update(100, true, (0, 0), false), None);
+        assert_eq!(hover.update(200, false, (0, 0), false), None);
+        assert_eq!(hover.update(250, false, (0, 0), false), Some(false));
     }
 
     #[test]

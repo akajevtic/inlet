@@ -53,6 +53,8 @@ pub enum Hit {
     Start(u64),
     PauseTimer,
     CancelTimer,
+    Item(usize),
+    Clear,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,17 +64,37 @@ pub enum Page {
     Ask,
     Translate,
     Focus,
+    Shelf,
+    Clipboard,
+    Launch,
 }
 
 impl Page {
-    pub const ALL: [Page; 5] = [Page::Music, Page::Lyrics, Page::Ask, Page::Translate, Page::Focus];
+    pub const ALL: [Page; 8] = [
+        Page::Music,
+        Page::Lyrics,
+        Page::Ask,
+        Page::Translate,
+        Page::Focus,
+        Page::Shelf,
+        Page::Clipboard,
+        Page::Launch,
+    ];
 
     pub fn size(self) -> (f32, f32) {
         match self {
             Page::Music => (420.0, 181.0),
             Page::Lyrics => (456.0, 181.0),
             Page::Focus => (420.0, 181.0),
-            Page::Ask | Page::Translate => WIDEST,
+            _ => WIDEST,
+        }
+    }
+
+    pub fn grid(self) -> Option<&'static Grid> {
+        match self {
+            Page::Shelf | Page::Launch => Some(&TILES),
+            Page::Clipboard => Some(&CARDS),
+            _ => None,
         }
     }
 
@@ -103,6 +125,51 @@ pub struct Player {
     pub previous: Rect,
     pub toggle: Rect,
     pub next: Rect,
+}
+
+pub struct Grid {
+    columns: usize,
+    cell: (f32, f32),
+}
+
+impl Grid {
+    pub fn place(&self, index: usize, scroll: f32) -> Rect {
+        let (column, row) = (index % self.columns, index / self.columns);
+        let (w, h) = self.cell;
+        Rect::new(LIST.x + column as f32 * w, LIST.y + row as f32 * h - scroll, w, h)
+    }
+
+    pub fn index(&self, scroll: f32, x: f32, y: f32) -> Option<usize> {
+        if !LIST.contains(x, y) {
+            return None;
+        }
+        let column = ((x - LIST.x) / self.cell.0) as usize;
+        let row = ((y - LIST.y + scroll) / self.cell.1) as usize;
+        Some(row * self.columns + column.min(self.columns - 1))
+    }
+
+    pub fn room(&self, count: usize) -> f32 {
+        (count.div_ceil(self.columns) as f32 * self.cell.1 - LIST.h).max(0.0)
+    }
+}
+
+pub const TILES: Grid = Grid { columns: 6, cell: (68.0, 62.0) };
+pub const CARDS: Grid = Grid { columns: 3, cell: (136.0, 62.0) };
+pub const LIST: Rect = Rect::new(24.0, 40.0, 408.0, 124.0);
+pub const LIST_TITLE: Rect = Rect::new(28.0, 13.0, 90.0, 22.0);
+pub const LIST_NOTE: Rect = Rect::new(108.0, 14.0, 240.0, 22.0);
+pub const EMPTY_TITLE: Rect = Rect::new(20.0, 66.0, 416.0, 24.0);
+pub const EMPTY_NOTE: Rect = Rect::new(20.0, 91.0, 416.0, 20.0);
+pub const CLEAR: Rect = Rect::new(364.0, 13.0, 64.0, 22.0);
+pub const ICON: f32 = 32.0;
+pub const PREVIEW: (f32, f32) = (116.0, 42.0);
+pub const DROP_ZONES: [(Rect, Page); 2] = [
+    (Rect::new(20.0, 18.0, 202.0, 146.0), Page::Shelf),
+    (Rect::new(234.0, 18.0, 202.0, 146.0), Page::Launch),
+];
+
+pub fn drop_zone(x: f32) -> Page {
+    if x < WIDEST.0 / 2.0 { Page::Shelf } else { Page::Launch }
 }
 
 pub const WIDEST: (f32, f32) = (456.0, 200.0);
@@ -218,6 +285,8 @@ pub fn hit(page: Page, ready: bool, x: f32, y: f32) -> Option<Hit> {
         return preset.map(|(_, minutes)| Hit::Start(*minutes));
     }
     let buttons: &[(Rect, Hit)] = match page {
+        Page::Shelf | Page::Clipboard => &[(CLEAR, Hit::Clear)],
+        Page::Launch => &[],
         Page::Focus => &[(PAUSE_TIMER, Hit::PauseTimer), (CANCEL_TIMER, Hit::CancelTimer)],
         _ if !ready => &[(PASTE_KEY, Hit::PasteKey), (GET_KEY, Hit::GetKey)],
         Page::Ask => &[
@@ -319,6 +388,38 @@ mod tests {
         assert_eq!(at(PASTE_KEY), Some(Hit::PasteKey));
         assert_eq!(at(GET_KEY), Some(Hit::GetKey));
         assert_eq!(at(ASK_INPUT), None);
+    }
+
+    #[test]
+    fn list_items_are_found_where_they_are_drawn() {
+        for grid in [&TILES, &CARDS] {
+            for scroll in [0.0, 30.0] {
+                for index in 0..grid.columns * 2 {
+                    let place = grid.place(index, scroll);
+                    let found = grid.index(scroll, place.x + 40.0, place.y + 35.0);
+                    assert_eq!(found, Some(index));
+                }
+            }
+        }
+        assert_eq!(TILES.index(0.0, LIST.x + 5.0, LIST.y - 1.0), None);
+        assert_eq!(on(Page::Clipboard, CLEAR), Some(Hit::Clear));
+        assert_eq!(on(Page::Launch, CLEAR), None);
+    }
+
+    #[test]
+    fn long_lists_scroll() {
+        assert_eq!(TILES.room(12), 0.0);
+        assert_eq!(TILES.room(13), 62.0);
+        assert_eq!(CARDS.room(20), 310.0);
+        assert_eq!(CARDS.room(0), 0.0);
+    }
+
+    #[test]
+    fn dropped_files_go_to_the_side_under_the_pointer() {
+        for (place, page) in DROP_ZONES {
+            assert_eq!(drop_zone(place.x), page);
+            assert_eq!(drop_zone(place.x + place.w), page);
+        }
     }
 
     #[test]
