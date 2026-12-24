@@ -16,7 +16,12 @@ impl Rect {
     }
 
     pub fn grow(&self, by: f32) -> Self {
-        Self::new(self.x - by, self.y - by, self.w + 2.0 * by, self.h + 2.0 * by)
+        Self::new(
+            self.x - by,
+            self.y - by,
+            self.w + 2.0 * by,
+            self.h + 2.0 * by,
+        )
     }
 
     pub fn mix(&self, to: &Self, t: f32) -> Self {
@@ -42,28 +47,28 @@ pub enum Hit {
     Volume(f32),
 }
 
-pub const OPEN: (f32, f32) = (620.0, 196.0);
-pub const IDLE: (f32, f32) = (180.0, 30.0);
-pub const PLAYING: (f32, f32) = (250.0, 30.0);
-pub const OPEN_RADIUS: f32 = 30.0;
-pub const CLOSED_RADIUS: f32 = 12.0;
-pub const OPEN_EAR: f32 = 16.0;
+pub const OPEN: (f32, f32) = (420.0, 181.0);
+pub const IDLE: (f32, f32) = (156.0, 30.0);
+pub const PLAYING: (f32, f32) = (200.0, 30.0);
+pub const OPEN_RADIUS: f32 = 32.0;
+pub const CLOSED_RADIUS: f32 = 13.0;
+pub const OPEN_EAR: f32 = 17.0;
 pub const CLOSED_EAR: f32 = 6.0;
 pub const OVERSHOOT: f32 = 24.0;
 
-pub const PAGE_ICON: Rect = Rect::new(24.0, 10.0, 28.0, 28.0);
-pub const CLOCK: Rect = Rect::new(396.0, 12.0, 200.0, 24.0);
-pub const ART: Rect = Rect::new(24.0, 54.0, 118.0, 118.0);
-pub const TITLE: Rect = Rect::new(162.0, 54.0, 434.0, 26.0);
-pub const ARTIST: Rect = Rect::new(162.0, 80.0, 434.0, 20.0);
-pub const ELAPSED: Rect = Rect::new(162.0, 105.0, 48.0, 18.0);
-pub const REMAINING: Rect = Rect::new(548.0, 105.0, 48.0, 18.0);
-pub const SEEK: Rect = Rect::new(214.0, 112.0, 330.0, 4.0);
-pub const PREVIOUS: Rect = Rect::new(162.0, 136.0, 36.0, 36.0);
-pub const TOGGLE: Rect = Rect::new(206.0, 136.0, 36.0, 36.0);
-pub const NEXT: Rect = Rect::new(250.0, 136.0, 36.0, 36.0);
-pub const VOLUME_ICON: Rect = Rect::new(454.0, 142.0, 24.0, 24.0);
-pub const VOLUME: Rect = Rect::new(486.0, 152.0, 110.0, 4.0);
+pub const HEADER: Rect = Rect::new(60.0, 19.0, 300.0, 20.0);
+pub const BARS: Rect = Rect::new(359.0, 21.0, 21.0, 16.0);
+pub const ART: Rect = Rect::new(11.0, 37.0, 65.0, 65.0);
+pub const TITLE: Rect = Rect::new(93.0, 63.0, 313.0, 22.0);
+pub const ARTIST: Rect = Rect::new(93.0, 83.0, 313.0, 18.0);
+pub const ELAPSED: Rect = Rect::new(14.0, 112.0, 52.0, 18.0);
+pub const REMAINING: Rect = Rect::new(350.0, 112.0, 56.0, 18.0);
+pub const SEEK: Rect = Rect::new(69.0, 119.0, 276.0, 4.0);
+pub const PREVIOUS: Rect = Rect::new(143.0, 132.0, 34.0, 34.0);
+pub const TOGGLE: Rect = Rect::new(193.0, 132.0, 34.0, 34.0);
+pub const NEXT: Rect = Rect::new(243.0, 132.0, 34.0, 34.0);
+pub const VOLUME_ICON: Rect = Rect::new(304.0, 140.0, 18.0, 18.0);
+pub const VOLUME: Rect = Rect::new(328.0, 147.0, 78.0, 4.0);
 
 pub fn along(track: &Rect, x: f32) -> f32 {
     ((x - track.x) / track.w).clamp(0.0, 1.0)
@@ -114,14 +119,17 @@ mod tests {
 
     #[test]
     fn empty_area_hits_nothing() {
-        assert_eq!(hit(350.0, 150.0), None);
+        assert_eq!(hit(100.0, 150.0), None);
         assert_eq!(hit(5.0, 5.0), None);
     }
 
     #[test]
     fn sliders_clamp_at_their_ends() {
         assert_eq!(hit(VOLUME.x - 5.0, VOLUME.y), Some(Hit::Volume(0.0)));
-        assert_eq!(hit(VOLUME.x + VOLUME.w + 5.0, VOLUME.y), Some(Hit::Volume(1.0)));
+        assert_eq!(
+            hit(VOLUME.x + VOLUME.w + 5.0, VOLUME.y),
+            Some(Hit::Volume(1.0))
+        );
     }
 
     #[test]

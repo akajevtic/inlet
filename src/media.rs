@@ -1,0 +1,464 @@
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use windows::Foundation::TypedEventHandler;
+use windows::Media::Control::{
+    GlobalSystemMediaTransportControlsSession as Session,
+    GlobalSystemMediaTransportControlsSessionManager as Manager,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnDemand, WICRect,
+};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    IStream,
+};
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+use windows::Win32::System::WinRT::CreateStreamOverRandomAccessStream;
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::core::Result;
+
+pub const WM_MEDIA: u32 = WM_APP + 1;
+const TICKS_PER_SECOND: f64 = 10_000_000.0;
+
+pub struct Art {
+    pub size: u32,
+    pub pixels: Vec<u8>,
+    pub accent: [f32; 3],
+}
+
+#[derive(Clone, Default)]
+pub struct Track {
+    pub title: String,
+    pub artist: String,
+    pub art: Option<Arc<Art>>,
+    pub playing: bool,
+    pub position: f64,
+    pub duration: f64,
+    pub measured: Option<Instant>,
+}
+
+impl Track {
+    pub fn progress(&self, now: Instant) -> Option<(f64, f64)> {
+        if self.duration <= 0.0 {
+            return None;
+        }
+        let passed = match self.measured {
+            Some(measured) if self.playing => now.saturating_duration_since(measured).as_secs_f64(),
+            _ => 0.0,
+        };
+        Some((
+            (self.position + passed).clamp(0.0, self.duration),
+            self.duration,
+        ))
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub track: Option<Track>,
+    pub volume: f32,
+}
+
+#[derive(Clone, Copy)]
+pub enum Command {
+    Previous,
+    Toggle,
+    Next,
+    Seek(f64),
+    Volume(f32),
+    ReadVolume,
+}
+
+enum Event {
+    Command(Command),
+    Session,
+    Track,
+    State,
+}
+
+pub struct Media {
+    events: Sender<Event>,
+    shared: Arc<Mutex<Snapshot>>,
+}
+
+impl Media {
+    pub fn start(hwnd: HWND, art_size: u32) -> Self {
+        let (events, inbox) = channel();
+        let shared = Arc::new(Mutex::new(Snapshot::default()));
+        let worker = Worker {
+            window: hwnd.0 as isize,
+            art_size,
+            events: events.clone(),
+            shared: shared.clone(),
+            session: None,
+        };
+        thread::spawn(move || worker.run(inbox));
+        Self { events, shared }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.shared.lock().unwrap().clone()
+    }
+
+    pub fn send(&self, command: Command) {
+        let _ = self.events.send(Event::Command(command));
+    }
+}
+
+struct Attached {
+    session: Session,
+    properties: i64,
+    playback: i64,
+    timeline: i64,
+}
+
+struct Worker {
+    window: isize,
+    art_size: u32,
+    events: Sender<Event>,
+    shared: Arc<Mutex<Snapshot>>,
+    session: Option<Attached>,
+}
+
+impl Worker {
+    fn run(mut self, inbox: Receiver<Event>) {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let manager = Manager::RequestAsync()
+            .and_then(|request| request.join())
+            .ok();
+        if let Some(manager) = &manager {
+            let events = self.events.clone();
+            let _ = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = events.send(Event::Session);
+                Ok(())
+            }));
+            self.attach(manager);
+        }
+        self.read_volume();
+        self.publish();
+
+        while let Ok(first) = inbox.recv() {
+            let (mut session, mut track, mut state) = (false, false, false);
+            for event in std::iter::once(first).chain(inbox.try_iter()) {
+                match event {
+                    Event::Command(command) => {
+                        let _ = self.execute(command);
+                    }
+                    Event::Session => session = true,
+                    Event::Track => track = true,
+                    Event::State => state = true,
+                }
+            }
+            if session && let Some(manager) = &manager {
+                self.attach(manager);
+            } else {
+                if track {
+                    self.read_track();
+                }
+                if state || track {
+                    self.read_state();
+                }
+            }
+            self.publish();
+        }
+    }
+
+    fn publish(&self) {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(self.window as _)), WM_MEDIA, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn attach(&mut self, manager: &Manager) {
+        if let Some(old) = self.session.take() {
+            let _ = old.session.RemoveMediaPropertiesChanged(old.properties);
+            let _ = old.session.RemovePlaybackInfoChanged(old.playback);
+            let _ = old.session.RemoveTimelinePropertiesChanged(old.timeline);
+        }
+        self.session = manager
+            .GetCurrentSession()
+            .and_then(|session| self.subscribe(session))
+            .ok();
+        self.shared.lock().unwrap().track = None;
+        self.read_track();
+        self.read_state();
+    }
+
+    fn subscribe(&self, session: Session) -> Result<Attached> {
+        let (track, playback, timeline) = (
+            self.events.clone(),
+            self.events.clone(),
+            self.events.clone(),
+        );
+        Ok(Attached {
+            properties: session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = track.send(Event::Track);
+                Ok(())
+            }))?,
+            playback: session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = playback.send(Event::State);
+                Ok(())
+            }))?,
+            timeline: session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = timeline.send(Event::State);
+                Ok(())
+            }))?,
+            session,
+        })
+    }
+
+    fn read_track(&self) {
+        let Some(attached) = &self.session else {
+            return;
+        };
+        let read = || -> Result<Track> {
+            let properties = attached.session.TryGetMediaPropertiesAsync()?.join()?;
+            let art = properties
+                .Thumbnail()
+                .and_then(|reference| reference.OpenReadAsync()?.join())
+                .and_then(|stream| unsafe {
+                    decode(&CreateStreamOverRandomAccessStream(&stream)?, self.art_size)
+                })
+                .ok();
+            Ok(Track {
+                title: properties.Title()?.to_string_lossy(),
+                artist: properties
+                    .Artist()
+                    .map(|artist| artist.to_string_lossy())
+                    .unwrap_or_default(),
+                art: art.map(Arc::new),
+                ..Default::default()
+            })
+        };
+        let fresh = read().ok().filter(|track| !track.title.is_empty());
+        let mut shared = self.shared.lock().unwrap();
+        shared.track = fresh.map(|fresh| match shared.track.take() {
+            Some(old) => Track {
+                playing: old.playing,
+                position: old.position,
+                duration: old.duration,
+                measured: old.measured,
+                ..fresh
+            },
+            None => fresh,
+        });
+    }
+
+    fn read_state(&self) {
+        let Some(attached) = &self.session else {
+            return;
+        };
+        let playing = attached
+            .session
+            .GetPlaybackInfo()
+            .and_then(|info| info.PlaybackStatus())
+            .is_ok_and(|status| status == Status::Playing);
+        let timeline = || -> Result<(f64, f64, f64)> {
+            let timeline = attached.session.GetTimelineProperties()?;
+            let start = timeline.StartTime()?.duration;
+            let now = unsafe { GetSystemTimeAsFileTime() };
+            let now = ((now.dwHighDateTime as i64) << 32) | now.dwLowDateTime as i64;
+            Ok((
+                (timeline.Position()?.duration - start) as f64 / TICKS_PER_SECOND,
+                (timeline.EndTime()?.duration - start) as f64 / TICKS_PER_SECOND,
+                (now - timeline.LastUpdatedTime()?.universal_time) as f64 / TICKS_PER_SECOND,
+            ))
+        };
+        let (position, duration, age) = timeline().unwrap_or_default();
+        let age = Duration::from_secs_f64(age.clamp(0.0, duration.max(0.0)));
+        if let Some(track) = &mut self.shared.lock().unwrap().track {
+            track.playing = playing;
+            track.position = position;
+            track.duration = duration;
+            track.measured = Instant::now().checked_sub(age);
+        }
+    }
+
+    fn read_volume(&self) {
+        if let Ok(volume) = endpoint().and_then(|endpoint| unsafe {
+            if endpoint.GetMute()?.as_bool() {
+                return Ok(0.0);
+            }
+            endpoint.GetMasterVolumeLevelScalar()
+        }) {
+            self.shared.lock().unwrap().volume = volume;
+        }
+    }
+
+    fn execute(&self, command: Command) -> Result<()> {
+        match command {
+            Command::ReadVolume => {
+                self.read_volume();
+                return Ok(());
+            }
+            Command::Volume(level) => {
+                self.shared.lock().unwrap().volume = level;
+                let endpoint = endpoint()?;
+                unsafe {
+                    endpoint.SetMute(false, std::ptr::null())?;
+                    return endpoint.SetMasterVolumeLevelScalar(level, std::ptr::null());
+                }
+            }
+            _ => {}
+        }
+        let Some(Attached { session, .. }) = &self.session else {
+            return Ok(());
+        };
+        match command {
+            Command::Previous => session.TrySkipPreviousAsync()?.join()?,
+            Command::Toggle => session.TryTogglePlayPauseAsync()?.join()?,
+            Command::Next => session.TrySkipNextAsync()?.join()?,
+            Command::Seek(seconds) => {
+                if let Some(track) = &mut self.shared.lock().unwrap().track {
+                    track.position = seconds;
+                    track.measured = Some(Instant::now());
+                }
+                let start = session.GetTimelineProperties()?.StartTime()?.duration;
+                let ticks = start + (seconds * TICKS_PER_SECOND) as i64;
+                session.TryChangePlaybackPositionAsync(ticks)?.join()?
+            }
+            Command::Volume(_) | Command::ReadVolume => true,
+        };
+        Ok(())
+    }
+}
+
+fn endpoint() -> Result<IAudioEndpointVolume> {
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        devices
+            .GetDefaultAudioEndpoint(eRender, eConsole)?
+            .Activate(CLSCTX_ALL, None)
+    }
+}
+
+unsafe fn decode(stream: &IStream, size: u32) -> Result<Art> {
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let decoder = factory.CreateDecoderFromStream(
+            stream,
+            std::ptr::null(),
+            WICDecodeMetadataCacheOnDemand,
+        )?;
+        let frame = decoder.GetFrame(0)?;
+        let (mut width, mut height) = (0, 0);
+        frame.GetSize(&mut width, &mut height)?;
+        let side = width.min(height);
+        let square = WICRect {
+            X: ((width - side) / 2) as i32,
+            Y: ((height - side) / 2) as i32,
+            Width: side as i32,
+            Height: side as i32,
+        };
+        let clipper = factory.CreateBitmapClipper()?;
+        clipper.Initialize(&frame, &square)?;
+        let scaler = factory.CreateBitmapScaler()?;
+        scaler.Initialize(&clipper, size, size, WICBitmapInterpolationModeFant)?;
+        let converter = factory.CreateFormatConverter()?;
+        converter.Initialize(
+            &scaler,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+        let mut pixels = vec![0; (size * size * 4) as usize];
+        converter.CopyPixels(std::ptr::null(), size * 4, &mut pixels)?;
+        Ok(Art {
+            size,
+            accent: accent(&pixels),
+            pixels,
+        })
+    }
+}
+
+fn accent(pixels: &[u8]) -> [f32; 3] {
+    let mut sum = [0.0f32; 3];
+    let mut total = 0.0;
+    for pixel in pixels.as_chunks::<4>().0 {
+        let [b, g, r] = [pixel[0], pixel[1], pixel[2]].map(|channel| channel as f32 / 255.0);
+        let high = r.max(g).max(b);
+        let weight = high - r.min(g).min(b);
+        for (sum, channel) in sum.iter_mut().zip([r, g, b]) {
+            *sum += channel * weight;
+        }
+        total += weight;
+    }
+    let count = (pixels.len() / 4).max(1) as f32;
+    let high = sum[0].max(sum[1]).max(sum[2]);
+    if total / count < 0.04 || high <= 0.0 {
+        return [1.0; 3];
+    }
+    sum.map(|channel| 0.25 + 0.75 * channel / high)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(playing: bool, position: f64, duration: f64, measured: Instant) -> Track {
+        Track {
+            playing,
+            position,
+            duration,
+            measured: Some(measured),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn position_advances_only_while_playing() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(5);
+        assert_eq!(
+            track(true, 10.0, 60.0, start).progress(later),
+            Some((15.0, 60.0))
+        );
+        assert_eq!(
+            track(false, 10.0, 60.0, start).progress(later),
+            Some((10.0, 60.0))
+        );
+    }
+
+    #[test]
+    fn position_stays_within_the_track() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(500);
+        assert_eq!(
+            track(true, 10.0, 60.0, start).progress(later),
+            Some((60.0, 60.0))
+        );
+    }
+
+    #[test]
+    fn live_streams_have_no_progress() {
+        let start = Instant::now();
+        assert_eq!(track(true, 10.0, 0.0, start).progress(start), None);
+    }
+
+    #[test]
+    fn grey_art_gives_white() {
+        assert_eq!(accent(&[90, 90, 90, 255].repeat(16)), [1.0; 3]);
+        assert_eq!(accent(&[]), [1.0; 3]);
+    }
+
+    #[test]
+    fn red_art_gives_red() {
+        let [r, g, b] = accent(&[20, 20, 200, 255].repeat(16));
+        assert_eq!(r, 1.0);
+        assert!(g < 0.5 && b < 0.5);
+    }
+}

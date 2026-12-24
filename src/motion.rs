@@ -37,7 +37,11 @@ impl Spring {
         if seconds > LONGEST_FRAME {
             return self.finish();
         }
-        let damping = if self.target > 0.5 { DAMPING_OPEN } else { DAMPING_CLOSE };
+        let damping = if self.target > 0.5 {
+            DAMPING_OPEN
+        } else {
+            DAMPING_CLOSE
+        };
         let mut left = seconds;
         while left > 0.0 {
             let dt = left.min(SUBSTEP);
