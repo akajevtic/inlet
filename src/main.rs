@@ -1,11 +1,16 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod assistant;
+mod clipboard;
+mod editor;
+mod gemini;
 mod hover;
 mod layout;
 mod media;
 mod motion;
 mod render;
 mod tray;
+mod vault;
 
 use std::cell::RefCell;
 use std::time::Instant;
@@ -24,14 +29,15 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_RBUTTON,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Result, w};
 
+use assistant::{Assistant, Key, WM_ASSISTANT, split_translation};
+use editor::{Editor, Move};
 use hover::Hover;
-use layout::Hit;
+use layout::{Hit, Page};
 use media::{Command, Media, Snapshot, WM_MEDIA};
 use motion::Spring;
 use render::{Scene, Surface};
@@ -43,6 +49,10 @@ const HIDDEN_POLL_MS: u32 = 500;
 const BARS_MS: u32 = 33;
 const PLAYER_MS: u32 = 250;
 const COVER_CHECK_MS: u64 = 500;
+const BLINK_MS: u128 = 530;
+const PAGE_TURN_MS: u128 = 220;
+const WHEEL_STEP: f32 = 36.0;
+const KEY_PAGE: windows::core::PCWSTR = w!("https://aistudio.google.com/apikey");
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -60,8 +70,29 @@ pub fn toggle_hidden() {
     with_app(|app| app.hidden = !app.hidden);
 }
 
+pub fn has_key() -> bool {
+    with_app(|app| app.assistant.ready()).unwrap_or(false)
+}
+
+pub fn forget_key() {
+    with_app(|app| {
+        app.assistant.forget_key();
+        app.dirty = true;
+    });
+}
+
 struct App {
     hwnd: HWND,
+    assistant: Assistant,
+    page: Page,
+    width: Spring,
+    height: Spring,
+    typing: bool,
+    selecting: bool,
+    high_surrogate: Option<u16>,
+    returns_to: HWND,
+    last_key: Instant,
+    last_turn: Instant,
     surface: Surface,
     media: Media,
     snapshot: Snapshot,
@@ -88,8 +119,23 @@ impl App {
     fn new(hwnd: HWND) -> Result<Self> {
         let (scale, center, top) = placement();
         let now = Instant::now();
+        let (mut width, mut height) = (Spring::default(), Spring::default());
+        width.set_target(Page::Music.size().0);
+        height.set_target(Page::Music.size().1);
+        width.finish();
+        height.finish();
         Ok(Self {
             hwnd,
+            assistant: Assistant::new(hwnd),
+            page: Page::Music,
+            width,
+            height,
+            typing: false,
+            selecting: false,
+            high_surrogate: None,
+            returns_to: HWND::default(),
+            last_key: now,
+            last_turn: now,
             surface: Surface::new(scale)?,
             media: Media::start(hwnd, (layout::ART.w * scale).ceil() as u32),
             snapshot: Snapshot::default(),
@@ -130,23 +176,180 @@ impl App {
     }
 
     fn local(&self, at: POINT) -> (f32, f32) {
-        let left = self.center as f32 - layout::OPEN.0 * self.scale / 2.0;
-        (
-            (at.x as f32 - left) / self.scale,
-            (at.y - self.top) as f32 / self.scale,
-        )
+        let left = self.center as f32 - self.page.size().0 * self.scale / 2.0;
+        let y = (at.y - self.top) as f32 / self.scale;
+        ((at.x as f32 - left) / self.scale, if self.is_open() { y - layout::GAP } else { y })
     }
 
     fn covers(&self, at: POINT) -> bool {
         let (x, y) = self.local(at);
         let (width, height) = if self.is_open() {
-            layout::OPEN
+            self.page.size()
         } else if self.wide.target() > 0.5 {
             layout::PLAYING
         } else {
             layout::IDLE
         };
-        (x - layout::OPEN.0 / 2.0).abs() <= width / 2.0 && (0.0..height).contains(&y)
+        let top = if self.is_open() { -layout::GAP } else { 0.0 };
+        (x - self.page.size().0 / 2.0).abs() <= width / 2.0 && (top..height).contains(&y)
+    }
+
+    fn hit(&self, at: POINT) -> Option<Hit> {
+        let (x, y) = self.local(at);
+        layout::hit(self.page, self.assistant.ready(), x, y).filter(|hit| self.allowed(*hit))
+    }
+
+    fn allowed(&self, hit: Hit) -> bool {
+        let track = self.snapshot.track.as_ref();
+        match hit {
+            Hit::Previous => track.is_some_and(|track| track.can_previous),
+            Hit::Next => track.is_some_and(|track| track.can_next),
+            Hit::Seek(_) => track.is_some_and(|track| track.can_seek),
+            Hit::Toggle | Hit::Volume(_) => track.is_some(),
+            _ => true,
+        }
+    }
+
+    fn turn_to(&mut self, page: Page) {
+        self.page = page;
+        self.width.set_target(page.size().0);
+        self.height.set_target(page.size().1);
+        self.hot = None;
+        self.dirty = true;
+        if page.field().is_none() {
+            self.stop_typing();
+        }
+    }
+
+    fn start_typing(&mut self) {
+        self.last_key = Instant::now();
+        if self.typing {
+            return;
+        }
+        unsafe {
+            self.returns_to = GetForegroundWindow();
+            self.typing = SetForegroundWindow(self.hwnd).as_bool();
+            let _ = SetFocus(Some(self.hwnd));
+        }
+    }
+
+    fn stop_typing(&mut self) {
+        if std::mem::take(&mut self.typing) {
+            unsafe {
+                let _ = SetForegroundWindow(self.returns_to);
+            }
+        }
+    }
+
+    fn editor(&mut self) -> Option<&mut Editor> {
+        match self.page {
+            Page::Music => None,
+            Page::Ask => Some(&mut self.assistant.question),
+            Page::Translate => Some(&mut self.assistant.source),
+        }
+    }
+
+    fn submit(&mut self) {
+        match self.page {
+            Page::Music => {}
+            Page::Ask => self.assistant.ask(),
+            Page::Translate => self.assistant.translate(),
+        }
+        self.dirty = true;
+    }
+
+    fn letter(&mut self, letter: char) {
+        if !self.typing || letter.is_control() {
+            return;
+        }
+        if let Some(editor) = self.editor() {
+            editor.insert(letter.encode_utf8(&mut [0; 4]));
+        }
+        self.last_key = Instant::now();
+        self.dirty = true;
+    }
+
+    fn key(&mut self, key: VIRTUAL_KEY) {
+        if !self.typing {
+            return;
+        }
+        let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) } < 0;
+        let (control, shift) = (down(VK_CONTROL) && !down(VK_MENU), down(VK_SHIFT));
+        let hwnd = self.hwnd;
+        self.last_key = Instant::now();
+        self.dirty = true;
+        match key {
+            VK_ESCAPE => {
+                self.stop_typing();
+                self.hover.dismiss();
+                self.set_open(false);
+                return;
+            }
+            VK_RETURN if !shift || self.page == Page::Ask => return self.submit(),
+            _ => {}
+        }
+        let Some(editor) = self.editor() else { return };
+        let word = |one, many| if control { many } else { one };
+        match key {
+            VK_RETURN => editor.insert("\n"),
+            VK_BACK => editor.erase(word(Move::Left, Move::WordLeft)),
+            VK_DELETE => editor.erase(word(Move::Right, Move::WordRight)),
+            VK_LEFT => editor.go(word(Move::Left, Move::WordLeft), shift),
+            VK_RIGHT => editor.go(word(Move::Right, Move::WordRight), shift),
+            VK_HOME | VK_UP => editor.go(Move::Start, shift),
+            VK_END | VK_DOWN => editor.go(Move::End, shift),
+            VK_A if control => editor.select_all(),
+            VK_V if control => {
+                if let Ok(text) = clipboard::read(hwnd) {
+                    editor.insert(&text);
+                }
+            }
+            VK_C | VK_X
+                if control
+                    && !editor.selection().is_empty()
+                    && clipboard::write(hwnd, &editor.selected()).is_ok()
+                    && key == VK_X =>
+            {
+                editor.insert("");
+            }
+            _ => {}
+        }
+    }
+
+    fn wheel(&mut self, up: bool) {
+        if !self.is_open() {
+            return;
+        }
+        let change = if up { -WHEEL_STEP } else { WHEEL_STEP };
+        let (scroll, room) = match self.page {
+            Page::Ask => {
+                let answer = self.assistant.turns.last().map_or("", |turn| turn.answer.as_str());
+                let height = self.surface.text_height(answer, layout::ANSWER.w);
+                let room = height + layout::QUESTION_HEIGHT - layout::ANSWER.h;
+                (&mut self.assistant.scroll, if answer.is_empty() { 0.0 } else { room })
+            }
+            Page::Translate => {
+                let turn = self.assistant.translation.as_ref();
+                let (_, text) = split_translation(turn.map_or("", |turn| turn.answer.as_str()));
+                let height = self.surface.text_height(text, layout::RESULT_TEXT.w);
+                (&mut self.assistant.translation_scroll, height - layout::RESULT_TEXT.h)
+            }
+            Page::Music => (&mut self.assistant.scroll, 0.0),
+        };
+        if room > 0.0 {
+            *scroll = (*scroll + change).clamp(0.0, room);
+            self.dirty = true;
+            return;
+        }
+        if self.last_turn.elapsed().as_millis() < PAGE_TURN_MS {
+            return;
+        }
+        self.last_turn = Instant::now();
+        let index = Page::ALL.iter().position(|page| *page == self.page).unwrap_or(0);
+        let next = if up { index.checked_sub(1) } else { Some(index + 1) };
+        if let Some(page) = next.and_then(|next| Page::ALL.get(next)) {
+            self.turn_to(*page);
+        }
     }
 
     fn frame(&mut self) -> bool {
@@ -164,38 +367,36 @@ impl App {
         unsafe {
             let _ = GetCursorPos(&mut at);
         }
-        let pressed = self.drag.is_some() || (!self.is_open() && button_down());
-        if let Some(open) = self
-            .hover
-            .update(now_ms, self.covers(at), (at.x, at.y), pressed)
-        {
+        if self.typing && unsafe { GetForegroundWindow() } != self.hwnd {
+            self.typing = false;
+            self.dirty = true;
+        }
+        let held = self.drag.is_some() || self.selecting || self.typing;
+        let pressed = held || (!self.is_open() && button_down());
+        if let Some(open) = self.hover.update(now_ms, self.covers(at), (at.x, at.y), pressed) {
             self.set_open(open);
         }
         if self.is_open() && self.drag.is_none() {
-            let (x, y) = self.local(at);
-            let hot = layout::hit(x, y);
-            if hot.map(|hit| std::mem::discriminant(&hit))
-                != self.hot.map(|hit| std::mem::discriminant(&hit))
-            {
+            let hot = self.hit(at);
+            if hot != self.hot {
                 self.dirty = true;
             }
             self.hot = hot;
         }
 
-        let seconds = if self.animating {
-            self.last_frame.elapsed().as_secs_f32()
-        } else {
-            1.0 / 120.0
-        };
+        let seconds =
+            if self.animating { self.last_frame.elapsed().as_secs_f32() } else { 1.0 / 120.0 };
         self.last_frame = Instant::now();
-        self.animating = !(self.open.settled() && self.wide.settled());
+        let mut springs = [&mut self.open, &mut self.wide, &mut self.width, &mut self.height];
+        self.animating = springs.iter().any(|spring| !spring.settled());
         if self.animating {
-            if animations_enabled() {
-                self.open.step(seconds);
-                self.wide.step(seconds);
-            } else {
-                self.open.finish();
-                self.wide.finish();
+            let animated = animations_enabled();
+            for spring in &mut springs {
+                if animated {
+                    spring.step(seconds);
+                } else {
+                    spring.finish();
+                }
             }
         }
         if self.animating || self.dirty {
@@ -217,11 +418,13 @@ impl App {
                 _ => None,
             },
             seconds: self.started.elapsed().as_secs_f32() % 3600.0,
+            page: self.page,
+            size: (self.width.value(), self.height.value()),
+            assistant: &self.assistant,
+            typing: self.typing,
+            caret_on: self.last_key.elapsed().as_millis() / BLINK_MS % 2 == 0,
         };
-        if self
-            .surface
-            .present(self.hwnd, self.center, self.top, &scene)
-            .is_err()
+        if self.surface.present(self.hwnd, self.center, self.top, &scene).is_err()
             && let Ok(surface) = Surface::new(self.scale)
         {
             self.surface = surface;
@@ -229,12 +432,9 @@ impl App {
     }
 
     fn schedule(&mut self) {
-        let playing = self
-            .snapshot
-            .track
-            .as_ref()
-            .is_some_and(|track| track.playing);
-        let wanted = if playing {
+        let playing = self.snapshot.track.as_ref().is_some_and(|track| track.playing);
+        let bars = playing && (!self.is_open() || self.page == Page::Music);
+        let wanted = if bars {
             BARS_MS
         } else if self.is_open() {
             PLAYER_MS
@@ -272,6 +472,7 @@ impl App {
                 );
                 SetTimer(Some(self.hwnd), POLL, POLL_MS, None);
             } else {
+                self.typing = false;
                 self.hover = Hover::default();
                 self.set_open(false);
                 self.open.finish();
@@ -287,14 +488,11 @@ impl App {
         self.open.set_target(if open { 1.0 } else { 0.0 });
         self.hot = None;
         self.drag = None;
+        self.selecting = false;
         if open {
             self.media.send(Command::ReadVolume);
         }
-        let through = if open {
-            WINDOW_EX_STYLE(0)
-        } else {
-            WS_EX_TRANSPARENT
-        };
+        let through = if open { WINDOW_EX_STYLE(0) } else { WS_EX_TRANSPARENT };
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, (STYLE | through).0 as isize);
         }
@@ -309,22 +507,18 @@ impl App {
         if let Some(volume) = dragged {
             self.snapshot.volume = volume;
         }
-        self.wide.set_target(if self.snapshot.track.is_some() {
-            1.0
-        } else {
-            0.0
-        });
+        self.wide.set_target(if self.snapshot.track.is_some() { 1.0 } else { 0.0 });
         self.dirty = true;
     }
 
     fn press(&mut self, at: POINT) {
-        let (x, y) = self.local(at);
-        let has_track = self.snapshot.track.is_some();
-        match layout::hit(x, y).filter(|_| self.is_open() && has_track) {
-            Some(Hit::Previous) => self.media.send(Command::Previous),
-            Some(Hit::Toggle) => self.media.send(Command::Toggle),
-            Some(Hit::Next) => self.media.send(Command::Next),
-            Some(hit) => {
+        let Some(hit) = self.hit(at).filter(|_| self.is_open()) else { return };
+        self.dirty = true;
+        match hit {
+            Hit::Previous => self.media.send(Command::Previous),
+            Hit::Toggle => self.media.send(Command::Toggle),
+            Hit::Next => self.media.send(Command::Next),
+            Hit::Seek(_) | Hit::Volume(_) => {
                 self.drag = Some(hit);
                 self.hot = Some(hit);
                 self.slide(at);
@@ -332,11 +526,58 @@ impl App {
                     SetCapture(self.hwnd);
                 }
             }
-            None => {}
+            Hit::Page(index) => self.turn_to(Page::ALL[index]),
+            Hit::Field => {
+                self.start_typing();
+                self.selecting = true;
+                self.point_caret(at, false);
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
+            Hit::Send => self.submit(),
+            Hit::NewChat => self.assistant.new_chat(),
+            Hit::CopyAnswer => {
+                if let Some(turn) = self.assistant.turns.last() {
+                    let _ = clipboard::write(self.hwnd, &turn.answer);
+                }
+            }
+            Hit::CopyTranslation => {
+                if let Some(turn) = &self.assistant.translation {
+                    let _ = clipboard::write(self.hwnd, split_translation(&turn.answer).1);
+                }
+            }
+            Hit::PreviousLanguage => {
+                self.assistant.change_target(assistant::LANGUAGES.len() - 1);
+            }
+            Hit::NextLanguage => self.assistant.change_target(1),
+            Hit::PasteKey => {
+                if !matches!(self.assistant.key, Key::Checking(_)) {
+                    self.assistant.try_key(&clipboard::read(self.hwnd).unwrap_or_default());
+                }
+            }
+            Hit::GetKey => unsafe {
+                ShellExecuteW(None, w!("open"), KEY_PAGE, None, None, SW_SHOWNORMAL);
+            },
         }
     }
 
+    fn point_caret(&mut self, at: POINT, select: bool) {
+        let (x, y) = self.local(at);
+        let editor = match self.page {
+            Page::Music => return,
+            Page::Ask => &mut self.assistant.question,
+            Page::Translate => &mut self.assistant.source,
+        };
+        let index = self.surface.index_at(editor, self.page, x, y);
+        editor.go(Move::To(index), select);
+        self.dirty = true;
+    }
+
     fn slide(&mut self, at: POINT) {
+        if self.selecting {
+            return self.point_caret(at, true);
+        }
         let (x, _) = self.local(at);
         match &mut self.drag {
             Some(Hit::Seek(part)) => *part = layout::along(&layout::SEEK, x),
@@ -351,6 +592,7 @@ impl App {
     }
 
     fn release(&mut self) {
+        self.selecting = false;
         if let Some(Hit::Seek(part)) = self.drag.take()
             && let Some(track) = &mut self.snapshot.track
             && let Some((_, duration)) = track.progress(Instant::now())
@@ -368,9 +610,7 @@ const STYLE: WINDOW_EX_STYLE =
     WINDOW_EX_STYLE(WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0);
 
 fn button_down() -> bool {
-    [VK_LBUTTON, VK_RBUTTON]
-        .iter()
-        .any(|key| unsafe { GetAsyncKeyState(key.0 as i32) } < 0)
+    [VK_LBUTTON, VK_RBUTTON].iter().any(|key| unsafe { GetAsyncKeyState(key.0 as i32) } < 0)
 }
 
 fn animations_enabled() -> bool {
@@ -389,10 +629,8 @@ fn animations_enabled() -> bool {
 fn placement() -> (f32, i32, i32) {
     unsafe {
         let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
+        let mut info =
+            MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(monitor, &mut info);
         let (mut dpi, mut unused) = (96, 96);
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused);
@@ -416,10 +654,8 @@ fn full_screen_in_front(own: HWND) -> bool {
         if monitor != MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) {
             return false;
         }
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
+        let mut info =
+            MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let mut area = RECT::default();
         if !GetMonitorInfoW(monitor, &mut info).as_bool()
             || GetWindowRect(front, &mut area).is_err()
@@ -438,10 +674,7 @@ fn full_screen_in_front(own: HWND) -> bool {
 
 extern "system" fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let at = || {
-        let mut at = POINT {
-            x: lparam.0 as i16 as i32,
-            y: (lparam.0 >> 16) as i16 as i32,
-        };
+        let mut at = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut at);
         }
@@ -472,7 +705,35 @@ extern "system" fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPAR
             }
         }
         WM_CAPTURECHANGED => {
-            with_app(|app| app.drag = None);
+            with_app(|app| {
+                app.drag = None;
+                app.selecting = false;
+            });
+        }
+        WM_ASSISTANT => {
+            with_app(|app| {
+                app.assistant.receive();
+                app.dirty = true;
+            });
+        }
+        WM_CHAR => {
+            with_app(|app| {
+                let unit = wparam.0 as u16;
+                let units = match app.high_surrogate.take() {
+                    Some(high) => vec![high, unit],
+                    None => vec![unit],
+                };
+                match char::decode_utf16(units).next() {
+                    Some(Ok(letter)) => app.letter(letter),
+                    _ => app.high_surrogate = Some(unit),
+                }
+            });
+        }
+        WM_KEYDOWN => {
+            with_app(|app| app.key(VIRTUAL_KEY(wparam.0 as u16)));
+        }
+        WM_MOUSEWHEEL => {
+            with_app(|app| app.wheel((wparam.0 >> 16) as i16 > 0));
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             with_app(App::relocate);
@@ -524,6 +785,7 @@ fn main() -> Result<()> {
                 if message.message == WM_QUIT {
                     return Ok(());
                 }
+                let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
             if with_app(App::frame).unwrap_or(false) {

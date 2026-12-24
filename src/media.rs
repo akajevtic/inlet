@@ -7,6 +7,7 @@ use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
+    GlobalSystemMediaTransportControlsSessionPlaybackControls as Controls,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -27,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::Result;
 
 pub const WM_MEDIA: u32 = WM_APP + 1;
+const FAVORITE_PLAYER: &str = "deezer";
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
 
 pub struct Art {
@@ -41,6 +43,9 @@ pub struct Track {
     pub artist: String,
     pub art: Option<Arc<Art>>,
     pub playing: bool,
+    pub can_previous: bool,
+    pub can_next: bool,
+    pub can_seek: bool,
     pub position: f64,
     pub duration: f64,
     pub measured: Option<Instant>,
@@ -55,10 +60,7 @@ impl Track {
             Some(measured) if self.playing => now.saturating_duration_since(measured).as_secs_f64(),
             _ => 0.0,
         };
-        Some((
-            (self.position + passed).clamp(0.0, self.duration),
-            self.duration,
-        ))
+        Some(((self.position + passed).clamp(0.0, self.duration), self.duration))
     }
 }
 
@@ -134,12 +136,15 @@ impl Worker {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        let manager = Manager::RequestAsync()
-            .and_then(|request| request.join())
-            .ok();
+        let manager = Manager::RequestAsync().and_then(|request| request.join()).ok();
         if let Some(manager) = &manager {
             let events = self.events.clone();
             let _ = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = events.send(Event::Session);
+                Ok(())
+            }));
+            let events = self.events.clone();
+            let _ = manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
                 let _ = events.send(Event::Session);
                 Ok(())
             }));
@@ -186,21 +191,15 @@ impl Worker {
             let _ = old.session.RemovePlaybackInfoChanged(old.playback);
             let _ = old.session.RemoveTimelinePropertiesChanged(old.timeline);
         }
-        self.session = manager
-            .GetCurrentSession()
-            .and_then(|session| self.subscribe(session))
-            .ok();
+        self.session = choose(manager).and_then(|session| self.subscribe(session)).ok();
         self.shared.lock().unwrap().track = None;
         self.read_track();
         self.read_state();
     }
 
     fn subscribe(&self, session: Session) -> Result<Attached> {
-        let (track, playback, timeline) = (
-            self.events.clone(),
-            self.events.clone(),
-            self.events.clone(),
-        );
+        let (track, playback, timeline) =
+            (self.events.clone(), self.events.clone(), self.events.clone());
         Ok(Attached {
             properties: session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
                 let _ = track.send(Event::Track);
@@ -246,6 +245,9 @@ impl Worker {
         shared.track = fresh.map(|fresh| match shared.track.take() {
             Some(old) => Track {
                 playing: old.playing,
+                can_previous: old.can_previous,
+                can_next: old.can_next,
+                can_seek: old.can_seek,
                 position: old.position,
                 duration: old.duration,
                 measured: old.measured,
@@ -259,11 +261,14 @@ impl Worker {
         let Some(attached) = &self.session else {
             return;
         };
-        let playing = attached
-            .session
-            .GetPlaybackInfo()
-            .and_then(|info| info.PlaybackStatus())
-            .is_ok_and(|status| status == Status::Playing);
+        let info = attached.session.GetPlaybackInfo();
+        let playing = info
+            .as_ref()
+            .is_ok_and(|info| info.PlaybackStatus().is_ok_and(|status| status == Status::Playing));
+        let controls = info.and_then(|info| info.Controls()).ok();
+        let allowed = |check: fn(&Controls) -> Result<bool>| {
+            controls.as_ref().is_some_and(|controls| check(controls).unwrap_or(false))
+        };
         let timeline = || -> Result<(f64, f64, f64)> {
             let timeline = attached.session.GetTimelineProperties()?;
             let start = timeline.StartTime()?.duration;
@@ -279,6 +284,9 @@ impl Worker {
         let age = Duration::from_secs_f64(age.clamp(0.0, duration.max(0.0)));
         if let Some(track) = &mut self.shared.lock().unwrap().track {
             track.playing = playing;
+            track.can_previous = allowed(Controls::IsPreviousEnabled);
+            track.can_next = allowed(Controls::IsNextEnabled);
+            track.can_seek = allowed(Controls::IsPlaybackPositionEnabled);
             track.position = position;
             track.duration = duration;
             track.measured = Instant::now().checked_sub(age);
@@ -334,12 +342,26 @@ impl Worker {
     }
 }
 
+fn choose(manager: &Manager) -> Result<Session> {
+    let sessions: Vec<Session> = manager.GetSessions()?.into_iter().collect();
+    let names: Vec<String> = sessions
+        .iter()
+        .map(|session| session.SourceAppUserModelId().unwrap_or_default().to_string_lossy())
+        .collect();
+    match favorite(&names) {
+        Some(index) => Ok(sessions[index].clone()),
+        None => manager.GetCurrentSession(),
+    }
+}
+
+fn favorite(names: &[String]) -> Option<usize> {
+    names.iter().position(|name| name.to_lowercase().contains(FAVORITE_PLAYER))
+}
+
 fn endpoint() -> Result<IAudioEndpointVolume> {
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        devices
-            .GetDefaultAudioEndpoint(eRender, eConsole)?
-            .Activate(CLSCTX_ALL, None)
+        devices.GetDefaultAudioEndpoint(eRender, eConsole)?.Activate(CLSCTX_ALL, None)
     }
 }
 
@@ -377,11 +399,7 @@ unsafe fn decode(stream: &IStream, size: u32) -> Result<Art> {
         )?;
         let mut pixels = vec![0; (size * size * 4) as usize];
         converter.CopyPixels(std::ptr::null(), size * 4, &mut pixels)?;
-        Ok(Art {
-            size,
-            accent: accent(&pixels),
-            pixels,
-        })
+        Ok(Art { size, accent: accent(&pixels), pixels })
     }
 }
 
@@ -410,43 +428,36 @@ mod tests {
     use super::*;
 
     fn track(playing: bool, position: f64, duration: f64, measured: Instant) -> Track {
-        Track {
-            playing,
-            position,
-            duration,
-            measured: Some(measured),
-            ..Default::default()
-        }
+        Track { playing, position, duration, measured: Some(measured), ..Default::default() }
     }
 
     #[test]
     fn position_advances_only_while_playing() {
         let start = Instant::now();
         let later = start + Duration::from_secs(5);
-        assert_eq!(
-            track(true, 10.0, 60.0, start).progress(later),
-            Some((15.0, 60.0))
-        );
-        assert_eq!(
-            track(false, 10.0, 60.0, start).progress(later),
-            Some((10.0, 60.0))
-        );
+        assert_eq!(track(true, 10.0, 60.0, start).progress(later), Some((15.0, 60.0)));
+        assert_eq!(track(false, 10.0, 60.0, start).progress(later), Some((10.0, 60.0)));
     }
 
     #[test]
     fn position_stays_within_the_track() {
         let start = Instant::now();
         let later = start + Duration::from_secs(500);
-        assert_eq!(
-            track(true, 10.0, 60.0, start).progress(later),
-            Some((60.0, 60.0))
-        );
+        assert_eq!(track(true, 10.0, 60.0, start).progress(later), Some((60.0, 60.0)));
     }
 
     #[test]
     fn live_streams_have_no_progress() {
         let start = Instant::now();
         assert_eq!(track(true, 10.0, 0.0, start).progress(start), None);
+    }
+
+    #[test]
+    fn deezer_comes_first() {
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        assert_eq!(favorite(&names(&["Brave", "com.deezer.deezer-desktop"])), Some(1));
+        assert_eq!(favorite(&names(&["Deezer.exe", "Brave"])), Some(0));
+        assert_eq!(favorite(&names(&["Brave", "Spotify"])), None);
     }
 
     #[test]

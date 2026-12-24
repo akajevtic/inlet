@@ -17,3 +17,17 @@ The delay includes the 60 ms settle time. Opening redraws every 5 ms, which matc
 ## Toolchain
 
 The GNU linker that ships with Rust produced programs that crashed at start. `.cargo/config.toml` uses the LLVM linker from the same toolchain. It also needs `llvm-dlltool.exe`, which is a copy of `llvm-ar.exe` from the `llvm-tools` component, placed in `.cargo/bin` of the user folder.
+
+## After phase 2
+
+Same method, with the floating shape and the Ask and Translate pages.
+
+| | Result |
+|---|---|
+| Memory collapsed | 5.8 to 8.7 MB |
+| Memory expanded | 7.1 to 7.3 MB |
+| Delay, median and worst | 71 to 77 ms, 84 ms |
+| Closing | starts after about 65 ms, done after about 190 ms |
+| Focus | kept on hover and clicks, returned after `Esc` |
+
+Ask and Translate were tested against a local stand-in server, and the real service was only asked to refuse an invalid key. Memory during a real request is not measured.

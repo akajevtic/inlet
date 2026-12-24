@@ -1,6 +1,5 @@
-const STIFFNESS: f32 = 420.0;
-const DAMPING_OPEN: f32 = 33.0;
-const DAMPING_CLOSE: f32 = 41.0;
+const RISING: (f32, f32) = (420.0, 33.0);
+const FALLING: (f32, f32) = (2600.0, 100.0);
 const SUBSTEP: f32 = 0.002;
 const LONGEST_FRAME: f32 = 0.1;
 
@@ -9,6 +8,7 @@ pub struct Spring {
     value: f32,
     velocity: f32,
     target: f32,
+    falling: bool,
 }
 
 impl Spring {
@@ -25,7 +25,10 @@ impl Spring {
     }
 
     pub fn set_target(&mut self, target: f32) {
-        self.target = target;
+        if target != self.target {
+            self.falling = target < self.value;
+            self.target = target;
+        }
     }
 
     pub fn finish(&mut self) {
@@ -37,15 +40,11 @@ impl Spring {
         if seconds > LONGEST_FRAME {
             return self.finish();
         }
-        let damping = if self.target > 0.5 {
-            DAMPING_OPEN
-        } else {
-            DAMPING_CLOSE
-        };
+        let (stiffness, damping) = if self.falling { FALLING } else { RISING };
         let mut left = seconds;
         while left > 0.0 {
             let dt = left.min(SUBSTEP);
-            let force = STIFFNESS * (self.target - self.value) - damping * self.velocity;
+            let force = stiffness * (self.target - self.value) - damping * self.velocity;
             self.velocity += force * dt;
             self.value += self.velocity * dt;
             left -= dt;
@@ -80,6 +79,18 @@ mod tests {
         spring.set_target(1.0);
         spring.step(0.005);
         assert!(spring.value() > 0.0);
+    }
+
+    #[test]
+    fn closing_is_nearly_done_after_120_ms() {
+        let mut spring = Spring::default();
+        spring.set_target(1.0);
+        spring.finish();
+        spring.set_target(0.0);
+        for _ in 0..24 {
+            spring.step(0.005);
+        }
+        assert!(spring.value() < 0.06, "{}", spring.value());
     }
 
     #[test]

@@ -11,7 +11,8 @@ use windows::core::{Result, w};
 
 const WM_TRAY: u32 = WM_APP + 2;
 const HIDE: usize = 1;
-const EXIT: usize = 2;
+const FORGET: usize = 2;
+const EXIT: usize = 3;
 const ICON_SIZE: i32 = 32;
 
 thread_local! {
@@ -112,28 +113,21 @@ unsafe fn icon() -> Result<HICON> {
 unsafe fn menu(hwnd: HWND) -> Result<()> {
     unsafe {
         let menu = CreatePopupMenu()?;
-        let checked = if crate::is_hidden() {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        };
+        let checked = if crate::is_hidden() { MF_CHECKED } else { MF_UNCHECKED };
         AppendMenuW(menu, MF_STRING | checked, HIDE, w!("Hide notch"))?;
+        if crate::has_key() {
+            AppendMenuW(menu, MF_STRING, FORGET, w!("Remove Gemini key"))?;
+        }
         AppendMenuW(menu, MF_STRING, EXIT, w!("Exit"))?;
         let mut at = POINT::default();
         GetCursorPos(&mut at)?;
         let _ = SetForegroundWindow(hwnd);
-        let chosen = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY,
-            at.x,
-            at.y,
-            None,
-            hwnd,
-            None,
-        );
+        let chosen =
+            TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, None, hwnd, None);
         DestroyMenu(menu)?;
         match chosen.0 as usize {
             HIDE => crate::toggle_hidden(),
+            FORGET => crate::forget_key(),
             EXIT => PostQuitMessage(0),
             _ => {}
         }

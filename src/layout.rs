@@ -16,12 +16,7 @@ impl Rect {
     }
 
     pub fn grow(&self, by: f32) -> Self {
-        Self::new(
-            self.x - by,
-            self.y - by,
-            self.w + 2.0 * by,
-            self.h + 2.0 * by,
-        )
+        Self::new(self.x - by, self.y - by, self.w + 2.0 * by, self.h + 2.0 * by)
     }
 
     pub fn mix(&self, to: &Self, t: f32) -> Self {
@@ -45,14 +40,50 @@ pub enum Hit {
     Next,
     Seek(f32),
     Volume(f32),
+    Page(usize),
+    Field,
+    Send,
+    CopyAnswer,
+    NewChat,
+    CopyTranslation,
+    PreviousLanguage,
+    NextLanguage,
+    PasteKey,
+    GetKey,
 }
 
-pub const OPEN: (f32, f32) = (420.0, 181.0);
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Page {
+    Music,
+    Ask,
+    Translate,
+}
+
+impl Page {
+    pub const ALL: [Page; 3] = [Page::Music, Page::Ask, Page::Translate];
+
+    pub fn size(self) -> (f32, f32) {
+        match self {
+            Page::Music => (420.0, 181.0),
+            Page::Ask | Page::Translate => WIDEST,
+        }
+    }
+
+    pub fn field(self) -> Option<Rect> {
+        match self {
+            Page::Music => None,
+            Page::Ask => Some(ASK_INPUT),
+            Page::Translate => Some(SOURCE_TEXT),
+        }
+    }
+}
+
+pub const WIDEST: (f32, f32) = (456.0, 200.0);
+pub const GAP: f32 = 8.0;
 pub const IDLE: (f32, f32) = (156.0, 30.0);
 pub const PLAYING: (f32, f32) = (200.0, 30.0);
 pub const OPEN_RADIUS: f32 = 32.0;
 pub const CLOSED_RADIUS: f32 = 13.0;
-pub const OPEN_EAR: f32 = 17.0;
 pub const CLOSED_EAR: f32 = 6.0;
 pub const OVERSHOOT: f32 = 24.0;
 
@@ -70,24 +101,73 @@ pub const NEXT: Rect = Rect::new(243.0, 132.0, 34.0, 34.0);
 pub const VOLUME_ICON: Rect = Rect::new(304.0, 140.0, 18.0, 18.0);
 pub const VOLUME: Rect = Rect::new(328.0, 147.0, 78.0, 4.0);
 
+pub const ASK_ICON: Rect = Rect::new(16.0, 15.0, 20.0, 20.0);
+pub const ASK_INPUT: Rect = Rect::new(44.0, 13.0, 352.0, 24.0);
+pub const SEND: Rect = Rect::new(408.0, 9.0, 32.0, 32.0);
+pub const RULE: Rect = Rect::new(20.0, 49.0, 416.0, 1.0);
+pub const ANSWER: Rect = Rect::new(24.0, 58.0, 408.0, 102.0);
+pub const QUESTION_HEIGHT: f32 = 34.0;
+pub const HINT: Rect = Rect::new(24.0, 166.0, 150.0, 20.0);
+pub const COPY: Rect = Rect::new(296.0, 164.0, 56.0, 22.0);
+pub const NEW_CHAT: Rect = Rect::new(358.0, 164.0, 76.0, 22.0);
+
+pub const SOURCE_PILL: Rect = Rect::new(14.0, 14.0, 208.0, 22.0);
+pub const TARGET_PILL: Rect = Rect::new(234.0, 14.0, 208.0, 22.0);
+pub const PREVIOUS_LANGUAGE: Rect = Rect::new(234.0, 14.0, 28.0, 22.0);
+pub const NEXT_LANGUAGE: Rect = Rect::new(414.0, 14.0, 28.0, 22.0);
+pub const SOURCE_BOX: Rect = Rect::new(14.0, 42.0, 208.0, 118.0);
+pub const RESULT_BOX: Rect = Rect::new(234.0, 42.0, 208.0, 118.0);
+pub const SOURCE_TEXT: Rect = Rect::new(24.0, 50.0, 188.0, 82.0);
+pub const RESULT_TEXT: Rect = Rect::new(244.0, 50.0, 188.0, 82.0);
+pub const COUNTER: Rect = Rect::new(112.0, 138.0, 100.0, 16.0);
+pub const COPY_RESULT: Rect = Rect::new(380.0, 134.0, 54.0, 20.0);
+pub const TRANSLATE_HINT: Rect = Rect::new(24.0, 163.0, 408.0, 18.0);
+
+pub const KEY_TITLE: Rect = Rect::new(28.0, 38.0, 400.0, 24.0);
+pub const KEY_NOTE: Rect = Rect::new(28.0, 66.0, 400.0, 40.0);
+pub const PASTE_KEY: Rect = Rect::new(130.0, 118.0, 92.0, 28.0);
+pub const GET_KEY: Rect = Rect::new(234.0, 118.0, 92.0, 28.0);
+const DOT_CELL: f32 = 14.0;
+
+pub fn dot(page: Page, index: usize) -> Rect {
+    let (width, height) = page.size();
+    let left = (width - DOT_CELL * Page::ALL.len() as f32) / 2.0;
+    Rect::new(left + DOT_CELL * index as f32, height - 14.0, DOT_CELL, 12.0)
+}
+
 pub fn along(track: &Rect, x: f32) -> f32 {
     ((x - track.x) / track.w).clamp(0.0, 1.0)
 }
 
-pub fn hit(x: f32, y: f32) -> Option<Hit> {
-    if PREVIOUS.contains(x, y) {
-        Some(Hit::Previous)
-    } else if TOGGLE.contains(x, y) {
-        Some(Hit::Toggle)
-    } else if NEXT.contains(x, y) {
-        Some(Hit::Next)
-    } else if SEEK.grow(8.0).contains(x, y) {
-        Some(Hit::Seek(along(&SEEK, x)))
-    } else if VOLUME.grow(10.0).contains(x, y) {
-        Some(Hit::Volume(along(&VOLUME, x)))
-    } else {
-        None
+pub fn hit(page: Page, key_ready: bool, x: f32, y: f32) -> Option<Hit> {
+    if let Some(index) = (0..Page::ALL.len()).find(|index| dot(page, *index).contains(x, y)) {
+        return Some(Hit::Page(index));
     }
+    let buttons: &[(Rect, Hit)] = match page {
+        Page::Music => {
+            if SEEK.grow(8.0).contains(x, y) {
+                return Some(Hit::Seek(along(&SEEK, x)));
+            }
+            if VOLUME.grow(10.0).contains(x, y) {
+                return Some(Hit::Volume(along(&VOLUME, x)));
+            }
+            &[(PREVIOUS, Hit::Previous), (TOGGLE, Hit::Toggle), (NEXT, Hit::Next)]
+        }
+        _ if !key_ready => &[(PASTE_KEY, Hit::PasteKey), (GET_KEY, Hit::GetKey)],
+        Page::Ask => &[
+            (SEND, Hit::Send),
+            (ASK_INPUT, Hit::Field),
+            (COPY, Hit::CopyAnswer),
+            (NEW_CHAT, Hit::NewChat),
+        ],
+        Page::Translate => &[
+            (PREVIOUS_LANGUAGE, Hit::PreviousLanguage),
+            (NEXT_LANGUAGE, Hit::NextLanguage),
+            (SOURCE_BOX, Hit::Field),
+            (COPY_RESULT, Hit::CopyTranslation),
+        ],
+    };
+    buttons.iter().find(|(place, _)| place.contains(x, y)).map(|(_, hit)| *hit)
 }
 
 pub fn time_text(seconds: f64) -> String {
@@ -104,8 +184,12 @@ pub fn time_text(seconds: f64) -> String {
 mod tests {
     use super::*;
 
+    fn on(page: Page, rect: Rect) -> Option<Hit> {
+        hit(page, true, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+    }
+
     fn center(rect: Rect) -> Option<Hit> {
-        hit(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+        on(Page::Music, rect)
     }
 
     #[test]
@@ -119,17 +203,38 @@ mod tests {
 
     #[test]
     fn empty_area_hits_nothing() {
-        assert_eq!(hit(100.0, 150.0), None);
-        assert_eq!(hit(5.0, 5.0), None);
+        assert_eq!(hit(Page::Music, true, 100.0, 150.0), None);
+        assert_eq!(hit(Page::Music, true, 5.0, 5.0), None);
     }
 
     #[test]
     fn sliders_clamp_at_their_ends() {
-        assert_eq!(hit(VOLUME.x - 5.0, VOLUME.y), Some(Hit::Volume(0.0)));
+        assert_eq!(hit(Page::Music, true, VOLUME.x - 5.0, VOLUME.y), Some(Hit::Volume(0.0)));
         assert_eq!(
-            hit(VOLUME.x + VOLUME.w + 5.0, VOLUME.y),
+            hit(Page::Music, true, VOLUME.x + VOLUME.w + 5.0, VOLUME.y),
             Some(Hit::Volume(1.0))
         );
+    }
+
+    #[test]
+    fn pages_have_their_own_controls() {
+        assert_eq!(on(Page::Ask, ASK_INPUT), Some(Hit::Field));
+        assert_eq!(on(Page::Ask, SEND), Some(Hit::Send));
+        assert_eq!(on(Page::Translate, SOURCE_TEXT), Some(Hit::Field));
+        assert_eq!(on(Page::Translate, NEXT_LANGUAGE), Some(Hit::NextLanguage));
+        for page in Page::ALL {
+            for index in 0..Page::ALL.len() {
+                assert_eq!(on(page, dot(page, index)), Some(Hit::Page(index)));
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_key_only_key_buttons_work() {
+        let at = |rect: Rect| hit(Page::Ask, false, rect.x + 5.0, rect.y + 5.0);
+        assert_eq!(at(PASTE_KEY), Some(Hit::PasteKey));
+        assert_eq!(at(GET_KEY), Some(Hit::GetKey));
+        assert_eq!(at(ASK_INPUT), None);
     }
 
     #[test]

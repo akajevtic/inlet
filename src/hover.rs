@@ -1,15 +1,20 @@
-const SETTLE_MS: u64 = 60;
+const SETTLE_MS: u64 = 50;
 const SETTLE_RADIUS: i32 = 24;
-const LEAVE_MS: u64 = 300;
+const LEAVE_MS: u64 = 50;
 
 #[derive(Default)]
 pub struct Hover {
     open: bool,
     anchor: Option<(u64, (i32, i32))>,
     left_at: Option<u64>,
+    dismissed: bool,
 }
 
 impl Hover {
+    pub fn dismiss(&mut self) {
+        *self = Self { dismissed: true, ..Self::default() };
+    }
+
     pub fn update(
         &mut self,
         now_ms: u64,
@@ -30,7 +35,10 @@ impl Hover {
             return Some(false);
         }
 
-        if !inside || button_down {
+        if !inside {
+            self.dismissed = false;
+        }
+        if !inside || button_down || self.dismissed {
             self.anchor = None;
             return None;
         }
@@ -55,7 +63,7 @@ mod tests {
     fn opened() -> Hover {
         let mut hover = Hover::default();
         hover.update(0, true, (0, 0), false);
-        assert_eq!(hover.update(60, true, (0, 0), false), Some(true));
+        assert_eq!(hover.update(50, true, (0, 0), false), Some(true));
         hover
     }
 
@@ -63,8 +71,8 @@ mod tests {
     fn opens_after_settling() {
         let mut hover = Hover::default();
         assert_eq!(hover.update(0, true, (0, 0), false), None);
-        assert_eq!(hover.update(59, true, (3, 0), false), None);
-        assert_eq!(hover.update(60, true, (3, 0), false), Some(true));
+        assert_eq!(hover.update(49, true, (3, 0), false), None);
+        assert_eq!(hover.update(50, true, (3, 0), false), Some(true));
     }
 
     #[test]
@@ -87,17 +95,28 @@ mod tests {
     fn closes_after_leaving() {
         let mut hover = opened();
         assert_eq!(hover.update(100, false, (0, 0), false), None);
-        assert_eq!(hover.update(399, false, (0, 0), false), None);
-        assert_eq!(hover.update(400, false, (0, 0), false), Some(false));
+        assert_eq!(hover.update(149, false, (0, 0), false), None);
+        assert_eq!(hover.update(150, false, (0, 0), false), Some(false));
     }
 
     #[test]
     fn returning_in_time_keeps_it_open() {
         let mut hover = opened();
         hover.update(100, false, (0, 0), false);
-        hover.update(300, true, (0, 0), false);
-        assert_eq!(hover.update(500, false, (0, 0), false), None);
-        assert_eq!(hover.update(799, false, (0, 0), false), None);
+        hover.update(140, true, (0, 0), false);
+        assert_eq!(hover.update(200, false, (0, 0), false), None);
+        assert_eq!(hover.update(249, false, (0, 0), false), None);
+    }
+
+    #[test]
+    fn dismissed_stays_closed_until_the_pointer_leaves() {
+        let mut hover = opened();
+        hover.dismiss();
+        assert_eq!(hover.update(100, true, (0, 0), false), None);
+        assert_eq!(hover.update(900, true, (0, 0), false), None);
+        hover.update(1000, false, (0, 0), false);
+        hover.update(1100, true, (0, 0), false);
+        assert_eq!(hover.update(1150, true, (0, 0), false), Some(true));
     }
 
     #[test]

@@ -12,16 +12,20 @@ use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows::core::{HSTRING, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::layout::{self, Hit, Rect, mix};
+use crate::assistant::{Assistant, Key, LANGUAGES, Status, Turn, split_translation};
+use crate::editor::Editor;
+use crate::layout::{self, Hit, Page, Rect, mix};
 use crate::media::{Art, Snapshot, Track};
 
-const CANVAS_WIDTH: f32 = layout::OPEN.0 + 2.0 * layout::OPEN_EAR + layout::OVERSHOOT;
-const CANVAS_HEIGHT: f32 = layout::OPEN.1 + layout::OVERSHOOT;
+const CANVAS_WIDTH: f32 = layout::WIDEST.0 + 2.0 * layout::OVERSHOOT;
+const CANVAS_HEIGHT: f32 = layout::WIDEST.1 + layout::GAP + layout::OVERSHOOT;
+const DETACH: f32 = 0.25;
+const SELECTION: [f32; 3] = [0.2, 0.45, 0.95];
+const BOX: [f32; 3] = [0.085; 3];
 const WHITE: [f32; 3] = [1.0; 3];
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
+const MONTHS: [&str; 12] =
+    ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 pub struct Scene<'a> {
     pub open: f32,
@@ -30,6 +34,11 @@ pub struct Scene<'a> {
     pub hot: Option<Hit>,
     pub seeking: Option<f32>,
     pub seconds: f32,
+    pub page: Page,
+    pub size: (f32, f32),
+    pub assistant: &'a Assistant,
+    pub typing: bool,
+    pub caret_on: bool,
 }
 
 struct Fonts {
@@ -39,6 +48,7 @@ struct Fonts {
     time: IDWriteTextFormat,
     icon: IDWriteTextFormat,
     large_icon: IDWriteTextFormat,
+    small_icon: IDWriteTextFormat,
 }
 
 pub struct Surface {
@@ -93,63 +103,48 @@ impl Surface {
                 dpiY: 96.0 * scale,
                 ..Default::default()
             })?;
-            target.BindDC(
-                dc,
-                &RECT {
-                    left: 0,
-                    top: 0,
-                    right: width,
-                    bottom: height,
-                },
-            )?;
+            target.BindDC(dc, &RECT { left: 0, top: 0, right: width, bottom: height })?;
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = target.CreateSolidColorBrush(&color(WHITE, 1.0), None)?;
-            Ok(Self {
-                scale,
-                dc,
-                bitmap,
-                factory,
-                target,
-                brush,
-                fonts: Fonts::new()?,
-                art: None,
-            })
+            Ok(Self { scale, dc, bitmap, factory, target, brush, fonts: Fonts::new()?, art: None })
         }
     }
 
     pub fn present(&mut self, hwnd: HWND, center: i32, top: i32, scene: &Scene) -> Result<()> {
         let closed = mix(layout::IDLE.0, layout::PLAYING.0, scene.wide);
-        let width = mix(closed, layout::OPEN.0, scene.open);
-        let height = mix(layout::IDLE.1, layout::OPEN.1, scene.open);
-        let ear = mix(layout::CLOSED_EAR, layout::OPEN_EAR, scene.open).max(0.0);
+        let width = mix(closed, scene.size.0, scene.open);
+        let height = mix(layout::IDLE.1, scene.size.1, scene.open);
+        let ear = layout::CLOSED_EAR * (1.0 - scene.open / DETACH).clamp(0.0, 1.0);
+        let detached = ((scene.open - DETACH) / (1.0 - DETACH)).max(0.0);
         let radius = mix(layout::CLOSED_RADIUS, layout::OPEN_RADIUS, scene.open).max(0.0);
-        let body = Rect::new((CANVAS_WIDTH - width) / 2.0, 0.0, width, height);
+        let corner = layout::OPEN_RADIUS * detached.min(1.0);
+        let body = Rect::new((CANVAS_WIDTH - width) / 2.0, layout::GAP * detached, width, height);
 
         unsafe {
             self.target.BeginDraw();
             self.target.Clear(Some(&color([0.0; 3], 0.0)));
+            let shape = self.shape(&body, ear, corner, radius)?;
             self.brush.SetColor(&color([0.0; 3], 1.0));
-            self.target
-                .FillGeometry(&self.shape(&body, ear, radius)?, &self.brush, None);
-            self.target
-                .PushAxisAlignedClip(&bounds(&body), D2D1_ANTIALIAS_MODE_ALIASED);
+            self.target.FillGeometry(&shape, &self.brush, None);
+            self.target.PushAxisAlignedClip(&bounds(&body), D2D1_ANTIALIAS_MODE_ALIASED);
             self.content(&body, scene)?;
             self.target.PopAxisAlignedClip();
+            if detached > 0.0 {
+                self.brush.SetColor(&color(WHITE, 0.12 * detached.min(1.0)));
+                self.target.DrawGeometry(&shape, &self.brush, 1.0, None);
+            }
             self.target.EndDraw(None, None)?;
 
-            let left = ((body.x - ear) * self.scale).floor() as i32;
-            let right = ((body.x + body.w + ear) * self.scale).ceil() as i32;
+            let left = ((body.x - ear - 1.0) * self.scale).floor() as i32;
+            let right = ((body.x + body.w + ear + 1.0) * self.scale).ceil() as i32;
             let canvas = (CANVAS_WIDTH * self.scale / 2.0).round() as i32;
             UpdateLayeredWindow(
                 hwnd,
                 None,
-                Some(&POINT {
-                    x: center - canvas + left,
-                    y: top,
-                }),
+                Some(&POINT { x: center - canvas + left, y: top }),
                 Some(&SIZE {
                     cx: right - left,
-                    cy: (height * self.scale).ceil() as i32,
+                    cy: ((body.y + height + 1.0) * self.scale).ceil() as i32,
                 }),
                 Some(self.dc),
                 Some(&POINT { x: left, y: 0 }),
@@ -165,12 +160,18 @@ impl Surface {
         }
     }
 
-    unsafe fn shape(&self, body: &Rect, ear: f32, radius: f32) -> Result<ID2D1PathGeometry> {
+    unsafe fn shape(
+        &self,
+        body: &Rect,
+        ear: f32,
+        corner: f32,
+        radius: f32,
+    ) -> Result<ID2D1PathGeometry> {
         const CURVE: f32 = 0.5523;
         unsafe {
-            let (left, right, bottom) = (body.x, body.x + body.w, body.h);
-            let radius = radius.min(bottom - ear).max(0.0);
-            let (e, r) = (ear * (1.0 - CURVE), radius * (1.0 - CURVE));
+            let (left, top, right, bottom) = (body.x, body.y, body.x + body.w, body.y + body.h);
+            let radius = radius.min(body.h - ear.max(corner)).max(0.0);
+            let (e, c, r) = (ear * (1.0 - CURVE), corner * (1.0 - CURVE), radius * (1.0 - CURVE));
             let path = self.factory.CreatePathGeometry()?;
             let sink = path.Open()?;
             let curve = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| {
@@ -180,22 +181,24 @@ impl Surface {
                     point3: point(c),
                 })
             };
-            sink.BeginFigure(vector(left - ear, 0.0), D2D1_FIGURE_BEGIN_FILLED);
-            curve((left - e, 0.0), (left, e), (left, ear));
+            if ear > 0.0 {
+                sink.BeginFigure(vector(left - ear, top), D2D1_FIGURE_BEGIN_FILLED);
+                curve((left - e, top), (left, top + e), (left, top + ear));
+            } else {
+                sink.BeginFigure(vector(left + corner, top), D2D1_FIGURE_BEGIN_FILLED);
+                curve((left + c, top), (left, top + c), (left, top + corner));
+            }
             sink.AddLine(vector(left, bottom - radius));
-            curve(
-                (left, bottom - r),
-                (left + r, bottom),
-                (left + radius, bottom),
-            );
+            curve((left, bottom - r), (left + r, bottom), (left + radius, bottom));
             sink.AddLine(vector(right - radius, bottom));
-            curve(
-                (right - r, bottom),
-                (right, bottom - r),
-                (right, bottom - radius),
-            );
-            sink.AddLine(vector(right, ear));
-            curve((right, e), (right + e, 0.0), (right + ear, 0.0));
+            curve((right - r, bottom), (right, bottom - r), (right, bottom - radius));
+            if ear > 0.0 {
+                sink.AddLine(vector(right, top + ear));
+                curve((right, top + e), (right + e, top), (right + ear, top));
+            } else {
+                sink.AddLine(vector(right, top + corner));
+                curve((right, top + c), (right - c, top), (right - corner, top));
+            }
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             sink.Close()?;
             Ok(path)
@@ -204,36 +207,293 @@ impl Surface {
 
     unsafe fn content(&mut self, body: &Rect, scene: &Scene) -> Result<()> {
         unsafe {
-            let origin = (CANVAS_WIDTH - layout::OPEN.0) / 2.0;
+            let origin = (CANVAS_WIDTH - scene.page.size().0) / 2.0;
             let shown = ((scene.open - 0.45) / 0.5).clamp(0.0, 1.0);
             let track = scene.snapshot.track.as_ref();
+            let opacity = if scene.page == Page::Music {
+                scene.wide.max(scene.open).clamp(0.0, 1.0)
+            } else {
+                scene.wide.clamp(0.0, 1.0) * (1.0 - scene.open * 2.5).clamp(0.0, 1.0)
+            };
 
-            if let Some(track) = track {
+            if let Some(track) = track.filter(|_| opacity > 0.0) {
                 self.glow(track, body, (1.0 - scene.open) * scene.wide)?;
-                self.album(track, body, origin, scene)?;
-                self.bars(track, body, origin, scene);
+                self.album(track, body, origin, scene, opacity)?;
+                self.bars(track, body, origin, scene, opacity);
             }
             if shown > 0.0 {
-                self.target
-                    .SetTransform(&Matrix3x2::translation(origin, 0.0));
-                self.header(shown)?;
-                match track {
-                    Some(track) => self.player(track, scene, shown)?,
-                    None => {
-                        let middle = Rect::new(0.0, 60.0, layout::OPEN.0, 80.0);
-                        let font = self.fonts.body.clone();
-                        self.aligned(
-                            "Nothing playing",
-                            &font,
-                            &middle,
-                            0.5 * shown,
-                            DWRITE_TEXT_ALIGNMENT_CENTER,
-                        );
+                self.target.SetTransform(&Matrix3x2::translation(origin, layout::GAP));
+                match (scene.page, track) {
+                    (Page::Music, Some(track)) => {
+                        self.header(shown)?;
+                        self.player(track, scene, shown)?;
                     }
+                    (Page::Music, None) => {
+                        self.header(shown)?;
+                        let middle = Rect::new(0.0, 60.0, scene.page.size().0, 80.0);
+                        self.centered("Nothing playing", &self.fonts.body, &middle, 0.5 * shown);
+                    }
+                    _ if !scene.assistant.ready() => self.key_setup(scene, shown),
+                    (Page::Ask, _) => self.ask(scene, shown)?,
+                    (Page::Translate, _) => self.translate(scene, shown)?,
                 }
+                self.dots(scene, shown);
                 self.target.SetTransform(&Matrix3x2::identity());
             }
             Ok(())
+        }
+    }
+
+    unsafe fn dots(&self, scene: &Scene, shown: f32) {
+        for (index, page) in Page::ALL.into_iter().enumerate() {
+            let cell = layout::dot(scene.page, index);
+            let width = if page == scene.page { 12.0 } else { 4.0 };
+            let place = Rect::new(cell.x + (cell.w - width) / 2.0, cell.y + 4.0, width, 4.0);
+            let bright = page == scene.page || scene.hot == Some(Hit::Page(index));
+            unsafe { self.pill(&place, WHITE, if bright { 1.0 } else { 0.35 } * shown) };
+        }
+    }
+
+    unsafe fn key_setup(&self, scene: &Scene, shown: f32) {
+        unsafe {
+            let note = match &scene.assistant.key {
+                Key::Checking(_) => "Checking the key…",
+                Key::Refused(problem) => problem,
+                _ => "On the free plan Google may use what you send to improve its products.",
+            };
+            let title = "Ask and Translate use your own free Gemini key";
+            self.centered(title, &self.fonts.title, &layout::KEY_TITLE, shown);
+            self.centered(note, &self.fonts.body, &layout::KEY_NOTE, 0.6 * shown);
+            self.button("Paste key", &layout::PASTE_KEY, scene.hot == Some(Hit::PasteKey), shown);
+            self.button("Get a key", &layout::GET_KEY, scene.hot == Some(Hit::GetKey), shown);
+        }
+    }
+
+    unsafe fn ask(&self, scene: &Scene, shown: f32) -> Result<()> {
+        unsafe {
+            let assistant = scene.assistant;
+            self.icon('\u{E8BD}', &self.fonts.icon, &layout::ASK_ICON, WHITE, 0.7 * shown);
+            self.field(&assistant.question, Page::Ask, "Ask anything", scene, shown)?;
+            if scene.hot == Some(Hit::Send) {
+                self.pill(&layout::SEND, WHITE, 0.14 * shown);
+            }
+            let ready = if assistant.question.is_blank() { 0.35 } else { 1.0 };
+            self.icon('\u{E724}', &self.fonts.icon, &layout::SEND, WHITE, ready * shown);
+            self.pill(&layout::RULE, WHITE, 0.12 * shown);
+            self.text("Gemini · Enter to send", &self.fonts.body, &layout::HINT, 0.45 * shown);
+
+            let Some(turn) = assistant.turns.last() else { return Ok(()) };
+            self.target.PushAxisAlignedClip(&bounds(&layout::ANSWER), D2D1_ANTIALIAS_MODE_ALIASED);
+            let area = layout::ANSWER;
+            let top = area.y - assistant.scroll;
+            let asked = self.paragraph(&turn.question, &self.fonts.time, 280.0, 24.0, false)?;
+            let width = measured(&asked)?.width + 22.0;
+            let bubble = Rect::new(area.x + area.w - width, top, width, 26.0);
+            self.pill(&bubble, [0.17; 3], shown);
+            self.brush.SetColor(&color(WHITE, shown));
+            self.put(&asked, bubble.x + 11.0, top + 1.0);
+            let (text, opacity) = reply(turn, &turn.answer, "Thinking…");
+            let answer = self.paragraph(text, &self.fonts.time, area.w, 0.0, true)?;
+            self.brush.SetColor(&color(WHITE, opacity * shown));
+            self.put(&answer, area.x, top + layout::QUESTION_HEIGHT);
+            self.target.PopAxisAlignedClip();
+
+            if turn.status == Status::Done {
+                let hot = scene.hot == Some(Hit::CopyAnswer);
+                self.button("Copy", &layout::COPY, hot, shown);
+            }
+            self.button("New chat", &layout::NEW_CHAT, scene.hot == Some(Hit::NewChat), shown);
+            Ok(())
+        }
+    }
+
+    unsafe fn translate(&self, scene: &Scene, shown: f32) -> Result<()> {
+        unsafe {
+            let assistant = scene.assistant;
+            let answer = assistant.translation.as_ref().map_or("", |turn| turn.answer.as_str());
+            let (language, translated) = split_translation(answer);
+            for place in [&layout::SOURCE_PILL, &layout::TARGET_PILL] {
+                self.pill(place, [0.11; 3], shown);
+            }
+            let source = language.unwrap_or("Detect language");
+            self.centered(source, &self.fonts.body, &layout::SOURCE_PILL, shown);
+            let target = LANGUAGES[assistant.target];
+            self.centered(target, &self.fonts.body, &layout::TARGET_PILL, shown);
+            for (glyph, place, hit) in [
+                ('\u{E76B}', &layout::PREVIOUS_LANGUAGE, Hit::PreviousLanguage),
+                ('\u{E76C}', &layout::NEXT_LANGUAGE, Hit::NextLanguage),
+            ] {
+                let opacity = if scene.hot == Some(hit) { 1.0 } else { 0.5 };
+                self.icon(glyph, &self.fonts.small_icon, place, WHITE, opacity * shown);
+            }
+            for place in [&layout::SOURCE_BOX, &layout::RESULT_BOX] {
+                self.rounded(place, 12.0, BOX, shown);
+            }
+            self.field(&assistant.source, Page::Translate, "Type or paste text", scene, shown)?;
+            let count = format!("{} / {}", assistant.source.len(), assistant.source.limit());
+            self.aligned(
+                &count,
+                &self.fonts.body,
+                &layout::COUNTER,
+                0.4 * shown,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+            );
+            if let Some(turn) = &assistant.translation {
+                let (text, opacity) = reply(turn, translated, "Translating…");
+                let area = layout::RESULT_TEXT;
+                let result = self.paragraph(text, &self.fonts.time, area.w, 0.0, true)?;
+                self.target.PushAxisAlignedClip(&bounds(&area), D2D1_ANTIALIAS_MODE_ALIASED);
+                self.brush.SetColor(&color(WHITE, opacity * shown));
+                self.put(&result, area.x, area.y - assistant.translation_scroll);
+                self.target.PopAxisAlignedClip();
+                if turn.status == Status::Done {
+                    let hot = scene.hot == Some(Hit::CopyTranslation);
+                    self.button("Copy", &layout::COPY_RESULT, hot, shown);
+                }
+            }
+            self.centered(
+                "Enter to translate · Shift+Enter for a new line",
+                &self.fonts.body,
+                &layout::TRANSLATE_HINT,
+                0.45 * shown,
+            );
+            Ok(())
+        }
+    }
+
+    unsafe fn field(
+        &self,
+        editor: &Editor,
+        page: Page,
+        hint: &str,
+        scene: &Scene,
+        shown: f32,
+    ) -> Result<()> {
+        let Some(place) = page.field() else { return Ok(()) };
+        unsafe {
+            if editor.len() == 0 {
+                let line = Rect { h: 24.0_f32.min(place.h), ..place };
+                self.text(hint, &self.fonts.time, &line, 0.4 * shown);
+            }
+            let (text, caret, shift) = self.field_text(editor, page, &place)?;
+            let area = place.grow(2.0);
+            self.target.PushAxisAlignedClip(&bounds(&area), D2D1_ANTIALIAS_MODE_ALIASED);
+            let (x, y) = (place.x - shift.0, place.y - shift.1);
+            let chosen = editor.selection();
+            if !chosen.is_empty() && scene.typing {
+                let start = editor.to_utf16(chosen.start);
+                let length = editor.to_utf16(chosen.end) - start;
+                let mut parts = [DWRITE_HIT_TEST_METRICS::default(); 64];
+                let mut count = 0;
+                let _ = text.HitTestTextRange(start, length, x, y, Some(&mut parts), &mut count);
+                self.brush.SetColor(&color(SELECTION, 0.6 * shown));
+                for part in parts.iter().take(count as usize) {
+                    let place = Rect::new(part.left, part.top, part.width, part.height);
+                    self.target.FillRectangle(&bounds(&place), &self.brush);
+                }
+            }
+            self.brush.SetColor(&color(WHITE, shown));
+            self.put(&text, x, y);
+            if scene.typing && scene.caret_on {
+                self.pill(&Rect { x: x + caret.x, y: y + caret.y, ..caret }, WHITE, shown);
+            }
+            self.target.PopAxisAlignedClip();
+            Ok(())
+        }
+    }
+
+    unsafe fn field_text(
+        &self,
+        editor: &Editor,
+        page: Page,
+        place: &Rect,
+    ) -> Result<(IDWriteTextLayout, Rect, (f32, f32))> {
+        unsafe {
+            let wrap = page == Page::Translate;
+            let height = if wrap { 0.0 } else { place.h };
+            let width = if wrap { place.w } else { f32::from(u16::MAX) };
+            let text = self.paragraph(&editor.text(), &self.fonts.time, width, height, wrap)?;
+            text.SetTrimming(&DWRITE_TRIMMING::default(), None)?;
+            let (mut x, mut y) = (0.0, 0.0);
+            let mut spot = DWRITE_HIT_TEST_METRICS::default();
+            let at = editor.to_utf16(editor.caret());
+            text.HitTestTextPosition(at, false, &mut x, &mut y, &mut spot)?;
+            let caret = Rect::new(x, y, 1.4, spot.height);
+            let shift = if wrap {
+                (0.0, (y + spot.height - place.h).max(0.0))
+            } else {
+                ((x + 2.0 - place.w).max(0.0), 0.0)
+            };
+            Ok((text, caret, shift))
+        }
+    }
+
+    pub fn index_at(&self, editor: &Editor, page: Page, x: f32, y: f32) -> usize {
+        let Some(place) = page.field() else { return 0 };
+        let find = || unsafe {
+            let (text, _, shift) = self.field_text(editor, page, &place)?;
+            let (mut trailing, mut inside) = Default::default();
+            let mut spot = DWRITE_HIT_TEST_METRICS::default();
+            let (x, y) = (x - place.x + shift.0, y - place.y + shift.1);
+            text.HitTestPoint(x, y, &mut trailing, &mut inside, &mut spot)?;
+            let after = if trailing.as_bool() { spot.length } else { 0 };
+            Result::Ok(editor.index_at_utf16(spot.textPosition + after))
+        };
+        find().unwrap_or(editor.len())
+    }
+
+    pub fn text_height(&self, text: &str, width: f32) -> f32 {
+        unsafe {
+            self.paragraph(text, &self.fonts.time, width, 0.0, true)
+                .and_then(|text| measured(&text))
+                .map_or(0.0, |size| size.height)
+        }
+    }
+
+    unsafe fn paragraph(
+        &self,
+        text: &str,
+        font: &IDWriteTextFormat,
+        width: f32,
+        height: f32,
+        wrap: bool,
+    ) -> Result<IDWriteTextLayout> {
+        unsafe {
+            let letters: Vec<u16> = text.encode_utf16().collect();
+            let layout = self.fonts.factory.CreateTextLayout(&letters, font, width, height)?;
+            layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            if wrap {
+                layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+                layout.SetTrimming(&DWRITE_TRIMMING::default(), None)?;
+                layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            }
+            Ok(layout)
+        }
+    }
+
+    unsafe fn put(&self, text: &IDWriteTextLayout, x: f32, y: f32) {
+        let options = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+        unsafe { self.target.DrawTextLayout(vector(x, y), text, &self.brush, options) };
+    }
+
+    unsafe fn button(&self, text: &str, place: &Rect, hot: bool, shown: f32) {
+        unsafe {
+            self.pill(place, if hot { [0.32; 3] } else { [0.19; 3] }, shown);
+            self.centered(text, &self.fonts.body, place, shown);
+        }
+    }
+
+    unsafe fn centered(&self, text: &str, font: &IDWriteTextFormat, place: &Rect, opacity: f32) {
+        unsafe { self.aligned(text, font, place, opacity, DWRITE_TEXT_ALIGNMENT_CENTER) }
+    }
+
+    unsafe fn rounded(&self, place: &Rect, radius: f32, tint: [f32; 3], opacity: f32) {
+        unsafe {
+            self.brush.SetColor(&color(tint, opacity));
+            self.target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: bounds(place), radiusX: radius, radiusY: radius },
+                &self.brush,
+            );
         }
     }
 
@@ -243,21 +503,16 @@ impl Surface {
         body: &Rect,
         origin: f32,
         scene: &Scene,
+        opacity: f32,
     ) -> Result<()> {
         unsafe {
             let small = Rect::new(body.x + 8.0, 5.0, 20.0, 20.0);
-            let large = Rect {
-                x: layout::ART.x + origin,
-                ..layout::ART
-            };
+            let large =
+                Rect { x: layout::ART.x + origin, y: layout::ART.y + layout::GAP, ..layout::ART };
             let place = small.mix(&large, scene.open);
             let radius = mix(5.0, 9.0, scene.open).max(0.0);
-            let rounded = D2D1_ROUNDED_RECT {
-                rect: bounds(&place),
-                radiusX: radius,
-                radiusY: radius,
-            };
-            let opacity = scene.wide.clamp(0.0, 1.0).max(scene.open.clamp(0.0, 1.0));
+            let rounded =
+                D2D1_ROUNDED_RECT { rect: bounds(&place), radiusX: radius, radiusY: radius };
 
             let current = self.art.as_ref().map(|(art, _)| Arc::as_ptr(art));
             if current != track.art.as_ref().map(Arc::as_ptr) {
@@ -290,10 +545,7 @@ impl Surface {
     unsafe fn upload(&self, art: &Art) -> Result<ID2D1BitmapBrush> {
         unsafe {
             let bitmap = self.target.CreateBitmap(
-                D2D_SIZE_U {
-                    width: art.size,
-                    height: art.size,
-                },
+                D2D_SIZE_U { width: art.size, height: art.size },
                 Some(art.pixels.as_ptr() as _),
                 art.size * 4,
                 &D2D1_BITMAP_PROPERTIES {
@@ -315,10 +567,7 @@ impl Surface {
         };
         unsafe {
             let stops = [(0.3, 0.0), (1.0, 0.45 * strength.min(1.0))].map(|(position, opacity)| {
-                D2D1_GRADIENT_STOP {
-                    position,
-                    color: color(art.accent, opacity),
-                }
+                D2D1_GRADIENT_STOP { position, color: color(art.accent, opacity) }
             });
             let stops = self.target.CreateGradientStopCollection(
                 &stops,
@@ -346,17 +595,14 @@ impl Surface {
         }
     }
 
-    unsafe fn bars(&self, track: &Track, body: &Rect, origin: f32, scene: &Scene) {
+    unsafe fn bars(&self, track: &Track, body: &Rect, origin: f32, scene: &Scene, opacity: f32) {
         let small = Rect::new(body.x + body.w - 28.0, 8.0, 18.0, 14.0);
-        let large = Rect {
-            x: layout::BARS.x + origin,
-            ..layout::BARS
-        };
+        let large =
+            Rect { x: layout::BARS.x + origin, y: layout::BARS.y + layout::GAP, ..layout::BARS };
         let place = small.mix(&large, scene.open);
         let step = place.w / 5.0;
-        for (index, (speed, shift)) in [(7.1, 0.0), (9.3, 1.7), (6.2, 3.1), (8.4, 4.6), (7.7, 0.9)]
-            .into_iter()
-            .enumerate()
+        for (index, (speed, shift)) in
+            [(7.1, 0.0), (9.3, 1.7), (6.2, 3.1), (8.4, 4.6), (7.7, 0.9)].into_iter().enumerate()
         {
             let level = if track.playing {
                 0.3 + 0.7 * (scene.seconds * speed + shift).sin().abs()
@@ -370,7 +616,7 @@ impl Surface {
                 step * 0.55,
                 height,
             );
-            unsafe { self.pill(&bar, WHITE, scene.wide.clamp(0.0, 1.0)) };
+            unsafe { self.pill(&bar, WHITE, opacity) };
         }
     }
 
@@ -395,10 +641,7 @@ impl Surface {
             layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             layout.SetFontWeight(
                 DWRITE_FONT_WEIGHT_BOLD,
-                DWRITE_TEXT_RANGE {
-                    startPosition: date.len() as u32,
-                    length: 5,
-                },
+                DWRITE_TEXT_RANGE { startPosition: date.len() as u32, length: 5 },
             )?;
             self.brush.SetColor(&color(WHITE, shown));
             self.target.DrawTextLayout(
@@ -414,24 +657,14 @@ impl Surface {
     unsafe fn player(&self, track: &Track, scene: &Scene, shown: f32) -> Result<()> {
         unsafe {
             self.text(&track.title, &self.fonts.title, &layout::TITLE, shown);
-            self.text(
-                &track.artist,
-                &self.fonts.body,
-                &layout::ARTIST,
-                0.5 * shown,
-            );
+            self.text(&track.artist, &self.fonts.body, &layout::ARTIST, 0.5 * shown);
 
             if let Some((position, duration)) = track.progress(Instant::now()) {
                 let part = scene.seeking.unwrap_or((position / duration) as f32);
                 let position = part as f64 * duration;
                 let hot = scene.seeking.is_some() || matches!(scene.hot, Some(Hit::Seek(_)));
                 self.slider(&layout::SEEK, part, hot, shown);
-                self.text(
-                    &layout::time_text(position),
-                    &self.fonts.time,
-                    &layout::ELAPSED,
-                    shown,
-                );
+                self.text(&layout::time_text(position), &self.fonts.time, &layout::ELAPSED, shown);
                 self.aligned(
                     &format!("-{}", layout::time_text(duration - position)),
                     &self.fonts.time,
@@ -441,24 +674,27 @@ impl Surface {
                 );
             }
 
-            for (place, hit) in [
-                (&layout::PREVIOUS, Hit::Previous),
-                (&layout::TOGGLE, Hit::Toggle),
-                (&layout::NEXT, Hit::Next),
+            let dim = |allowed: bool| if allowed { shown } else { 0.25 * shown };
+            for (place, hit, allowed) in [
+                (&layout::PREVIOUS, Hit::Previous, track.can_previous),
+                (&layout::TOGGLE, Hit::Toggle, true),
+                (&layout::NEXT, Hit::Next, track.can_next),
             ] {
-                if scene.hot == Some(hit) {
+                if allowed && scene.hot == Some(hit) {
                     self.pill(place, WHITE, 0.14 * shown);
                 }
             }
             let middle = layout::TOGGLE.y + layout::TOGGLE.h / 2.0;
             let center = |place: &Rect| place.x + place.w / 2.0;
-            self.brush.SetColor(&color(WHITE, shown));
+            self.brush.SetColor(&color(WHITE, dim(track.can_previous)));
             for (at, width) in [(0.0, -7.5), (8.0, -7.5)] {
                 self.triangle(center(&layout::PREVIOUS) + at, middle, width, 10.0)?;
             }
+            self.brush.SetColor(&color(WHITE, dim(track.can_next)));
             for (at, width) in [(0.0, 7.5), (-8.0, 7.5)] {
                 self.triangle(center(&layout::NEXT) + at, middle, width, 10.0)?;
             }
+            self.brush.SetColor(&color(WHITE, shown));
             let at = center(&layout::TOGGLE);
             if track.playing {
                 for x in [at - 5.0, at + 1.2] {
@@ -469,18 +705,8 @@ impl Surface {
             }
 
             let volume = scene.snapshot.volume;
-            let glyph = if volume <= 0.0 {
-                '\u{E74F}'
-            } else {
-                '\u{E767}'
-            };
-            self.icon(
-                glyph,
-                &self.fonts.icon,
-                &layout::VOLUME_ICON,
-                WHITE,
-                0.7 * shown,
-            );
+            let glyph = if volume <= 0.0 { '\u{E74F}' } else { '\u{E767}' };
+            self.icon(glyph, &self.fonts.icon, &layout::VOLUME_ICON, WHITE, 0.7 * shown);
             let hot = matches!(scene.hot, Some(Hit::Volume(_)));
             self.slider(&layout::VOLUME, volume, hot, shown);
             Ok(())
@@ -505,10 +731,7 @@ impl Surface {
         unsafe {
             let place = if hot { place.grow(1.0) } else { *place };
             self.pill(&place, WHITE, 0.2 * shown);
-            let filled = Rect {
-                w: place.w * part.clamp(0.0, 1.0),
-                ..place
-            };
+            let filled = Rect { w: place.w * part.clamp(0.0, 1.0), ..place };
             if filled.w >= place.h {
                 self.pill(&filled, WHITE, shown);
             }
@@ -516,18 +739,7 @@ impl Surface {
     }
 
     unsafe fn pill(&self, place: &Rect, tint: [f32; 3], opacity: f32) {
-        unsafe {
-            let radius = place.w.min(place.h) / 2.0;
-            self.brush.SetColor(&color(tint, opacity));
-            self.target.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: bounds(place),
-                    radiusX: radius,
-                    radiusY: radius,
-                },
-                &self.brush,
-            );
-        }
+        unsafe { self.rounded(place, place.w.min(place.h) / 2.0, tint, opacity) }
     }
 
     unsafe fn icon(
@@ -611,6 +823,7 @@ impl Fonts {
                 time: make(&text, DWRITE_FONT_WEIGHT_NORMAL, 13.0, left)?,
                 icon: make(&icons, DWRITE_FONT_WEIGHT_NORMAL, 14.0, middle)?,
                 large_icon: make(&icons, DWRITE_FONT_WEIGHT_NORMAL, 24.0, middle)?,
+                small_icon: make(&icons, DWRITE_FONT_WEIGHT_NORMAL, 9.0, middle)?,
                 factory,
             })
         }
@@ -635,22 +848,26 @@ unsafe fn installed(factory: &IDWriteFactory, names: &[&str]) -> Result<HSTRING>
     }
 }
 
-fn color(rgb: [f32; 3], a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F {
-        r: rgb[0],
-        g: rgb[1],
-        b: rgb[2],
-        a,
+fn reply<'a>(turn: &'a Turn, text: &'a str, waiting: &'a str) -> (&'a str, f32) {
+    match &turn.status {
+        Status::Failed(problem) => (problem, 0.6),
+        _ if text.is_empty() => (waiting, 0.5),
+        _ => (text, 1.0),
     }
 }
 
+unsafe fn measured(text: &IDWriteTextLayout) -> Result<DWRITE_TEXT_METRICS> {
+    let mut size = DWRITE_TEXT_METRICS::default();
+    unsafe { text.GetMetrics(&mut size)? };
+    Ok(size)
+}
+
+fn color(rgb: [f32; 3], a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r: rgb[0], g: rgb[1], b: rgb[2], a }
+}
+
 fn bounds(rect: &Rect) -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: rect.x,
-        top: rect.y,
-        right: rect.x + rect.w,
-        bottom: rect.y + rect.h,
-    }
+    D2D_RECT_F { left: rect.x, top: rect.y, right: rect.x + rect.w, bottom: rect.y + rect.h }
 }
 
 fn vector(x: f32, y: f32) -> Vector2 {

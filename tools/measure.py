@@ -38,10 +38,10 @@ def cpu(process):
     return (times[2].value + times[3].value) / 1e7
 
 
-def width(window):
+def size(window):
     area = wintypes.RECT()
     user.GetWindowRect(window, ctypes.byref(area))
-    return area.right - area.left
+    return area.right - area.left, area.bottom - area.top
 
 
 def load(process, seconds):
@@ -73,8 +73,8 @@ try:
     window = user.FindWindowW("InletNotch", None)
     process = kernel.OpenProcess(0x1000 | 0x0400 | 0x0010, False, app.pid)
     front = user.GetForegroundWindow()
-    closed = width(window)
-    print(f"collapsed: width {closed}, memory {memory(process)[0]:.1f} MB "
+    closed = size(window)
+    print(f"collapsed: size {closed}, memory {memory(process)[0]:.1f} MB "
           f"(committed {memory(process)[1]:.1f}), cpu {load(process, 6):.2f}%")
     if shots:
         shot(os.path.join(shots, "collapsed.png"))
@@ -83,18 +83,18 @@ try:
     for turn in range(8):
         user.SetCursorPos(center, 12)
         start = time.perf_counter()
-        while width(window) == closed and time.perf_counter() - start < 2:
+        while size(window) == closed and time.perf_counter() - start < 2:
             pass
         delays.append((time.perf_counter() - start) * 1000)
         time.sleep(0.7)
         if turn == 0:
-            full = width(window)
+            full = size(window)
             user.SetCursorPos(center - 110, 150)
             time.sleep(0.1)
             user.mouse_event(2, 0, 0, 0, 0)
             user.mouse_event(4, 0, 0, 0, 0)
             time.sleep(0.2)
-            print(f"expanded: width {full}, memory {memory(process)[0]:.1f} MB "
+            print(f"expanded: size {full}, memory {memory(process)[0]:.1f} MB "
                   f"(committed {memory(process)[1]:.1f}), cpu {load(process, 4):.2f}%")
             if shots:
                 shot(os.path.join(shots, "expanded.png"))
@@ -104,7 +104,7 @@ try:
         kept &= user.GetForegroundWindow() == front
     print(f"delay: median {statistics.median(delays):.0f} ms, worst {max(delays):.0f} ms")
     print(f"focus kept: {kept}")
-    print(f"collapsed again: width {width(window)}, memory {memory(process)[0]:.1f} MB")
+    print(f"collapsed again: size {size(window)}, memory {memory(process)[0]:.1f} MB")
 finally:
     app.kill()
     user.SetCursorPos(home.x, home.y)
