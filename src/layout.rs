@@ -1,0 +1,135 @@
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+
+    pub fn grow(&self, by: f32) -> Self {
+        Self::new(self.x - by, self.y - by, self.w + 2.0 * by, self.h + 2.0 * by)
+    }
+
+    pub fn mix(&self, to: &Self, t: f32) -> Self {
+        Self::new(
+            mix(self.x, to.x, t),
+            mix(self.y, to.y, t),
+            mix(self.w, to.w, t),
+            mix(self.h, to.h, t),
+        )
+    }
+}
+
+pub fn mix(from: f32, to: f32, t: f32) -> f32 {
+    from + (to - from) * t
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hit {
+    Previous,
+    Toggle,
+    Next,
+    Seek(f32),
+    Volume(f32),
+}
+
+pub const OPEN: (f32, f32) = (620.0, 196.0);
+pub const IDLE: (f32, f32) = (180.0, 30.0);
+pub const PLAYING: (f32, f32) = (250.0, 30.0);
+pub const OPEN_RADIUS: f32 = 30.0;
+pub const CLOSED_RADIUS: f32 = 12.0;
+pub const OPEN_EAR: f32 = 16.0;
+pub const CLOSED_EAR: f32 = 6.0;
+pub const OVERSHOOT: f32 = 24.0;
+
+pub const PAGE_ICON: Rect = Rect::new(24.0, 10.0, 28.0, 28.0);
+pub const CLOCK: Rect = Rect::new(396.0, 12.0, 200.0, 24.0);
+pub const ART: Rect = Rect::new(24.0, 54.0, 118.0, 118.0);
+pub const TITLE: Rect = Rect::new(162.0, 54.0, 434.0, 26.0);
+pub const ARTIST: Rect = Rect::new(162.0, 80.0, 434.0, 20.0);
+pub const ELAPSED: Rect = Rect::new(162.0, 105.0, 48.0, 18.0);
+pub const REMAINING: Rect = Rect::new(548.0, 105.0, 48.0, 18.0);
+pub const SEEK: Rect = Rect::new(214.0, 112.0, 330.0, 4.0);
+pub const PREVIOUS: Rect = Rect::new(162.0, 136.0, 36.0, 36.0);
+pub const TOGGLE: Rect = Rect::new(206.0, 136.0, 36.0, 36.0);
+pub const NEXT: Rect = Rect::new(250.0, 136.0, 36.0, 36.0);
+pub const VOLUME_ICON: Rect = Rect::new(454.0, 142.0, 24.0, 24.0);
+pub const VOLUME: Rect = Rect::new(486.0, 152.0, 110.0, 4.0);
+
+pub fn along(track: &Rect, x: f32) -> f32 {
+    ((x - track.x) / track.w).clamp(0.0, 1.0)
+}
+
+pub fn hit(x: f32, y: f32) -> Option<Hit> {
+    if PREVIOUS.contains(x, y) {
+        Some(Hit::Previous)
+    } else if TOGGLE.contains(x, y) {
+        Some(Hit::Toggle)
+    } else if NEXT.contains(x, y) {
+        Some(Hit::Next)
+    } else if SEEK.grow(8.0).contains(x, y) {
+        Some(Hit::Seek(along(&SEEK, x)))
+    } else if VOLUME.grow(10.0).contains(x, y) {
+        Some(Hit::Volume(along(&VOLUME, x)))
+    } else {
+        None
+    }
+}
+
+pub fn time_text(seconds: f64) -> String {
+    let total = seconds.max(0.0) as u64;
+    let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn center(rect: Rect) -> Option<Hit> {
+        hit(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+    }
+
+    #[test]
+    fn controls_hit_their_centers() {
+        assert_eq!(center(PREVIOUS), Some(Hit::Previous));
+        assert_eq!(center(TOGGLE), Some(Hit::Toggle));
+        assert_eq!(center(NEXT), Some(Hit::Next));
+        assert_eq!(center(SEEK), Some(Hit::Seek(0.5)));
+        assert_eq!(center(VOLUME), Some(Hit::Volume(0.5)));
+    }
+
+    #[test]
+    fn empty_area_hits_nothing() {
+        assert_eq!(hit(350.0, 150.0), None);
+        assert_eq!(hit(5.0, 5.0), None);
+    }
+
+    #[test]
+    fn sliders_clamp_at_their_ends() {
+        assert_eq!(hit(VOLUME.x - 5.0, VOLUME.y), Some(Hit::Volume(0.0)));
+        assert_eq!(hit(VOLUME.x + VOLUME.w + 5.0, VOLUME.y), Some(Hit::Volume(1.0)));
+    }
+
+    #[test]
+    fn time_is_readable() {
+        assert_eq!(time_text(0.0), "00:00");
+        assert_eq!(time_text(59.9), "00:59");
+        assert_eq!(time_text(60.0), "01:00");
+        assert_eq!(time_text(3600.0), "1:00:00");
+        assert_eq!(time_text(-4.0), "00:00");
+    }
+}
