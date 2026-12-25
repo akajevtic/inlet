@@ -90,6 +90,7 @@ struct Fonts {
     body: IDWriteTextFormat,
     small: IDWriteTextFormat,
     time: IDWriteTextFormat,
+    closed: IDWriteTextFormat,
     icon: IDWriteTextFormat,
     large_icon: IDWriteTextFormat,
     small_icon: IDWriteTextFormat,
@@ -317,9 +318,9 @@ impl Surface {
             if closed > 0.0 {
                 let now = GetLocalTime();
                 let clock = format!("{:02}:{:02}", now.wHour, now.wMinute);
-                let middle = Rect { h: layout::IDLE.1, ..*body };
+                let middle = Rect { y: body.y + 1.0, h: layout::IDLE.1, ..*body };
                 let label = scene.timer_label.unwrap_or(&clock);
-                self.centered(label, &self.fonts.time, &middle, closed);
+                self.centered(label, &self.fonts.closed, &middle, closed);
             }
             if shown > 0.0 {
                 self.target.SetTransform(&Matrix3x2::translation(origin, layout::GAP));
@@ -1415,6 +1416,7 @@ impl Fonts {
                 body: make(&text, DWRITE_FONT_WEIGHT_NORMAL, 12.0, left)?,
                 small: make(&text, DWRITE_FONT_WEIGHT_NORMAL, 11.0, left)?,
                 time: make(&text, DWRITE_FONT_WEIGHT_NORMAL, 13.0, left)?,
+                closed: make(&text, DWRITE_FONT_WEIGHT_BOLD, 13.0, left)?,
                 icon: make(&icons, DWRITE_FONT_WEIGHT_NORMAL, 14.0, middle)?,
                 large_icon: make(&icons, DWRITE_FONT_WEIGHT_NORMAL, 24.0, middle)?,
                 small_icon: make(&icons, DWRITE_FONT_WEIGHT_NORMAL, 9.0, middle)?,
