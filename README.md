@@ -2,7 +2,15 @@
 
 A small notch for the top of the Windows 11 screen, in the spirit of the Dynamic Island. Move the pointer over it and it opens. It never takes the focus from the window you are working in, except while you type in it.
 
-Written in Rust with Direct2D. No browser engine, no installer, no account. It uses about 6 to 11 MB of memory and opens in about 75 ms on the PC it was measured on, see [docs/measurements.md](docs/measurements.md).
+Written in Rust with Direct2D. No browser engine, no account. It uses about 6 to 11 MB of memory and opens in about 75 ms on the PC it was measured on, see [docs/measurements.md](docs/measurements.md).
+
+## Install
+
+Download `Inlet-Setup.exe` from the [latest release](https://github.com/akajevtic/inlet/releases/latest), run it and move the pointer to the top center of the screen. It installs for your Windows account only and needs no administrator.
+
+The setup is not signed, so Windows may show "Windows protected your PC". Choose "More info" and then "Run anyway".
+
+Made for Windows 11, 64-bit. Remove it in Windows Settings, under Apps. Your settings, the shelf and the encrypted Gemini key stay in `%LOCALAPPDATA%\Inlet`; delete that folder to remove them too.
 
 ## Pages
 
@@ -29,6 +37,8 @@ cargo build --release
 The program is `target\release\inlet.exe`.
 
 The `x86_64-pc-windows-gnu` toolchain also needs `llvm-dlltool.exe` on the path. Run `rustup component add llvm-tools` and copy `llvm-ar.exe` from that component to `%USERPROFILE%\.cargo\bin\llvm-dlltool.exe`.
+
+The setup is made by `installer\inlet.iss` with Inno Setup 6. Every push builds, installs, runs and removes it on GitHub, and a tag such as `v0.1.0` publishes it as a release.
 
 ## What leaves the computer
 

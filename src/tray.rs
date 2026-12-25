@@ -1,20 +1,19 @@
 use std::cell::Cell;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Result, w};
+use windows::core::{PCWSTR, Result, w};
 
 const WM_TRAY: u32 = WM_APP + 2;
 const HIDE: usize = 1;
 const FORGET: usize = 2;
 const EXIT: usize = 3;
 const START: usize = 4;
-const ICON_SIZE: i32 = 32;
+const ICON: PCWSTR = PCWSTR(1 as _);
 
 thread_local! {
     static RESTARTED: Cell<u32> = const { Cell::new(0) };
@@ -87,27 +86,11 @@ unsafe fn add(hwnd: HWND) {
 }
 
 unsafe fn icon() -> Result<HICON> {
-    let mut pixels = vec![0u32; (ICON_SIZE * ICON_SIZE) as usize];
-    for (index, pixel) in pixels.iter_mut().enumerate() {
-        let (x, y) = (index as i32 % ICON_SIZE, index as i32 / ICON_SIZE);
-        let screen = (2..30).contains(&x) && (5..27).contains(&y);
-        let notch = (9..23).contains(&x) && y < 14;
-        if screen {
-            *pixel = if notch { 0xFF101010 } else { 0xFFF2F2F2 };
-        }
-    }
     unsafe {
-        let shape = CreateBitmap(ICON_SIZE, ICON_SIZE, 1, 32, Some(pixels.as_ptr() as _));
-        let mask = CreateBitmap(ICON_SIZE, ICON_SIZE, 1, 1, None);
-        let icon = CreateIconIndirect(&ICONINFO {
-            fIcon: true.into(),
-            hbmMask: mask,
-            hbmColor: shape,
-            ..Default::default()
-        });
-        let _ = DeleteObject(shape.into());
-        let _ = DeleteObject(mask.into());
-        icon
+        let instance = GetModuleHandleW(None)?.into();
+        let (width, height) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+        let icon = LoadImageW(Some(instance), ICON, IMAGE_ICON, width, height, LR_DEFAULTCOLOR)?;
+        Ok(HICON(icon.0))
     }
 }
 
