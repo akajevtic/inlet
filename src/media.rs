@@ -26,12 +26,16 @@ use crate::picture;
 
 pub const WM_MEDIA: u32 = WM_APP + 1;
 const FAVORITE_PLAYER: &str = "deezer";
+const PALENESS: f32 = 0.25;
+const BRIGHTEST_SHADE: f32 = 0.24;
+const STRONGEST_CHANNEL: f32 = 0.6;
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
 
 pub struct Art {
     pub size: u32,
     pub pixels: Vec<u8>,
     pub accent: [f32; 3],
+    pub shades: [[f32; 3]; 2],
 }
 
 #[derive(Clone, Default)]
@@ -382,7 +386,7 @@ unsafe fn decode(stream: &IStream, size: u32) -> Result<Art> {
         let clipper = factory.CreateBitmapClipper()?;
         clipper.Initialize(&frame, &square)?;
         let pixels = picture::scaled(&factory, &clipper, (size, size))?.pixels;
-        Ok(Art { size, accent: accent(&pixels), pixels })
+        Ok(Art { size, accent: accent(&pixels), shades: shades(&pixels), pixels })
     }
 }
 
@@ -403,7 +407,20 @@ fn accent(pixels: &[u8]) -> [f32; 3] {
     if total / count < 0.04 || high <= 0.0 {
         return [1.0; 3];
     }
-    sum.map(|channel| 0.25 + 0.75 * channel / high)
+    sum.map(|channel| PALENESS + (1.0 - PALENESS) * channel / high)
+}
+
+fn shades(pixels: &[u8]) -> [[f32; 3]; 2] {
+    let (upper, lower) = pixels.split_at(pixels.len() / 8 * 4);
+    [upper, lower].map(|half| {
+        let tint = accent(half).map(|channel| (channel - PALENESS) / (1.0 - PALENESS));
+        let light = brightness(tint);
+        tint.map(|channel| channel * (BRIGHTEST_SHADE / light).min(STRONGEST_CHANNEL))
+    })
+}
+
+fn brightness([r, g, b]: [f32; 3]) -> f32 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
 #[cfg(test)]
@@ -454,5 +471,17 @@ mod tests {
         let [r, g, b] = accent(&[20, 20, 200, 255].repeat(16));
         assert_eq!(r, 1.0);
         assert!(g < 0.5 && b < 0.5);
+    }
+
+    #[test]
+    fn shades_follow_the_halves_and_stay_dark() {
+        let art = [[20, 20, 200, 255].repeat(8), [200, 40, 20, 255].repeat(8)].concat();
+        let [upper, lower] = shades(&art);
+        assert!(upper[0] > 2.0 * upper[2] && lower[2] > 2.0 * lower[0]);
+        for pixel in [[255, 255, 255, 255], [0, 255, 255, 255], [255, 0, 0, 255]] {
+            for shade in shades(&pixel.repeat(16)) {
+                assert!(brightness(shade) <= BRIGHTEST_SHADE + 0.001);
+            }
+        }
     }
 }

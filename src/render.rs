@@ -33,7 +33,9 @@ const EMPTY_LINE: f32 = 19.0;
 const LINE_GAP: f32 = 5.0;
 const FADE: f32 = 26.0;
 const SELECTION: [f32; 3] = [0.2, 0.45, 0.95];
-const BOX: [f32; 3] = [0.085; 3];
+const BOX: f32 = 0.085;
+const GLASS: f32 = 0.84;
+const DUSK: [[f32; 3]; 2] = [[0.2, 0.165, 0.38], [0.08, 0.22, 0.27]];
 const WHITE: [f32; 3] = [1.0; 3];
 const CLIP_LETTERS: usize = 160;
 const BLACK: [f32; 3] = [0.0; 3];
@@ -188,8 +190,7 @@ impl Surface {
             self.target.BeginDraw();
             self.target.Clear(Some(&color([0.0; 3], 0.0)));
             let shape = self.shape(&body, ear, corner, radius)?;
-            self.brush.SetColor(&color([0.0; 3], 1.0));
-            self.target.FillGeometry(&shape, &self.brush, None);
+            self.target.FillGeometry(&shape, &self.backdrop(&body, scene)?, None);
             self.target.PushAxisAlignedClip(&bounds(&body), D2D1_ANTIALIAS_MODE_ALIASED);
             self.content(&body, scene)?;
             self.target.PopAxisAlignedClip();
@@ -222,6 +223,32 @@ impl Surface {
                     ..Default::default()
                 }),
                 ULW_ALPHA,
+            )
+        }
+    }
+
+    unsafe fn backdrop(&self, body: &Rect, scene: &Scene) -> Result<ID2D1LinearGradientBrush> {
+        let open = scene.open.clamp(0.0, 1.0);
+        let art = scene.snapshot.track.as_ref().and_then(|track| track.art.as_ref());
+        let [first, last] = art.map_or(DUSK, |art| art.shades);
+        let middle = [0, 1, 2].map(|channel| 0.25 * (first[channel] + last[channel]));
+        let stops = [(0.0, first), (0.55, middle), (1.0, last)].map(|(position, shade)| {
+            let shade = shade.map(|channel| channel * open);
+            D2D1_GRADIENT_STOP { position, color: color(shade, mix(1.0, GLASS, open)) }
+        });
+        unsafe {
+            let stops = self.target.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            self.target.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: vector(body.x, body.y),
+                    endPoint: vector(body.x + body.w, body.y + body.h),
+                },
+                None,
+                &stops,
             )
         }
     }
@@ -306,7 +333,7 @@ impl Surface {
                     (Page::Music, None) => {
                         self.header(shown)?;
                         let middle = Rect::new(0.0, 60.0, scene.page.size().0, 80.0);
-                        self.centered("Nothing playing", &self.fonts.body, &middle, 0.5 * shown);
+                        self.centered("Nothing playing", &self.fonts.body, &middle, 0.65 * shown);
                     }
                     (Page::Lyrics, Some(track)) => {
                         self.player(track, &layout::SMALL_PLAYER, scene, shown)?;
@@ -314,7 +341,7 @@ impl Surface {
                     }
                     (Page::Lyrics, None) => {
                         let middle = Rect::new(0.0, 0.0, scene.page.size().0, 170.0);
-                        self.centered("Nothing playing", &self.fonts.body, &middle, 0.5 * shown);
+                        self.centered("Nothing playing", &self.fonts.body, &middle, 0.65 * shown);
                     }
                     (Page::Shelf | Page::Launch, _) => self.tiles(scene, shown)?,
                     (Page::Clipboard, _) => self.clips(scene, shown)?,
@@ -344,7 +371,7 @@ impl Surface {
                 State::Failed => "The lyrics service did not answer",
                 State::Ready(lines) => return self.sung(lines, scene.line, &area, shown),
             };
-            self.centered(note, &self.fonts.body, &area, 0.5 * shown);
+            self.centered(note, &self.fonts.body, &area, 0.65 * shown);
             Ok(())
         }
     }
@@ -411,7 +438,7 @@ impl Surface {
                 None => ("Focus", "The time left stays in the notch, a sound marks the end"),
             };
             self.centered(title, &self.fonts.title, &layout::FOCUS_TITLE, shown);
-            self.centered(note, &self.fonts.body, &layout::FOCUS_NOTE, 0.5 * shown);
+            self.centered(note, &self.fonts.body, &layout::FOCUS_NOTE, 0.65 * shown);
             for (place, minutes) in &layout::PRESETS {
                 let hot = scene.hot == Some(Hit::Start(*minutes));
                 self.button(&format!("{minutes} min"), place, hot, shown);
@@ -428,7 +455,7 @@ impl Surface {
             let icon = Rect { y: place.y + 34.0, h: 40.0, ..*place };
             let label = Rect { y: icon.y + icon.h, h: 24.0, ..*place };
             unsafe {
-                self.rounded(place, 16.0, if chosen { [0.2; 3] } else { BOX }, shown);
+                self.rounded(place, 16.0, WHITE, if chosen { 0.2 } else { BOX } * shown);
                 self.icon(glyph, &self.fonts.large_icon, &icon, WHITE, opacity);
                 self.centered(title, &self.fonts.title, &label, opacity);
             }
@@ -442,7 +469,7 @@ impl Surface {
                 _ => &layout::LIST_NOTE,
             };
             self.text(title, &self.fonts.title, &layout::LIST_TITLE, shown);
-            self.centered(note, &self.fonts.body, place, 0.45 * shown);
+            self.centered(note, &self.fonts.body, place, 0.6 * shown);
             if scene.page != Page::Launch {
                 self.button("Clear all", &layout::CLEAR, scene.hot == Some(Hit::Clear), shown);
             }
@@ -453,21 +480,21 @@ impl Surface {
         unsafe {
             for (slot, card) in scene.settings.cards.iter().enumerate() {
                 let place = &layout::SLOTS[slot];
-                self.rounded(place, 16.0, BOX, shown);
+                self.rounded(place, 16.0, WHITE, BOX * shown);
                 match card {
                     Card::Weather => self.weather(place, scene, shown)?,
                     Card::Clock => {
                         for (row, (city, time, note)) in scene.clocks.read().iter().enumerate() {
                             let line = layout::zone(slot, row);
                             if scene.hot == Some(Hit::Zone(row)) {
-                                self.rounded(&line, 10.0, [0.17; 3], shown);
+                                self.rounded(&line, 10.0, WHITE, 0.17 * shown);
                             }
                             let spare = if scene.monitor.battery.is_some() { 36.0 } else { 18.0 };
                             let inside = Rect { x: line.x + 9.0, w: line.w - spare, ..line };
                             let upper = Rect { y: line.y + 5.0, h: 18.0, ..inside };
                             let lower = Rect { y: line.y + 22.0, h: 16.0, ..inside };
                             self.text(city, &self.fonts.time, &upper, shown);
-                            self.text(note, &self.fonts.small, &lower, 0.5 * shown);
+                            self.text(note, &self.fonts.small, &lower, 0.65 * shown);
                             let end = DWRITE_TEXT_ALIGNMENT_TRAILING;
                             self.aligned(time, &self.fonts.number, &inside, shown, end);
                         }
@@ -500,7 +527,7 @@ impl Surface {
             let report = match &scene.weather.state {
                 Sky::Ready(report) => report,
                 Sky::Loading => {
-                    self.centered("Loading…", &self.fonts.body, &row(60.0, 24.0), 0.5 * shown);
+                    self.centered("Loading…", &self.fonts.body, &row(60.0, 24.0), 0.65 * shown);
                     return Ok(());
                 }
                 Sky::Failed(problem) => {
@@ -521,7 +548,7 @@ impl Surface {
                 report.wind
             );
             self.text(&range, &self.fonts.small, &row(102.0, 16.0), 0.6 * shown);
-            self.text("MET Norway", &self.fonts.small, &row(121.0, 16.0), 0.3 * shown);
+            self.text("MET Norway", &self.fonts.small, &row(121.0, 16.0), 0.5 * shown);
             Ok(())
         }
     }
@@ -531,7 +558,7 @@ impl Surface {
             let row = |y: f32, h: f32| Rect::new(place.x + 14.0, place.y + y, place.w - 28.0, h);
             self.text("Battery", &self.fonts.time, &row(9.0, 18.0), 0.7 * shown);
             let Some(battery) = &scene.monitor.battery else {
-                self.centered("No battery", &self.fonts.body, &row(60.0, 24.0), 0.5 * shown);
+                self.centered("No battery", &self.fonts.body, &row(60.0, 24.0), 0.65 * shown);
                 return;
             };
             let level = format!("{}%", battery.percent);
@@ -558,7 +585,7 @@ impl Surface {
             for column in 0..7 {
                 let day = DAYS[(first as usize + column + 1) % 7];
                 let place = layout::weekday(column);
-                self.centered(&day[..2], &self.fonts.small, &place, 0.4 * shown);
+                self.centered(&day[..2], &self.fonts.small, &place, 0.6 * shown);
             }
             for day in 1..=days {
                 let place = layout::day(lead + day - 1);
@@ -617,7 +644,7 @@ impl Surface {
 
     unsafe fn gauge(&self, place: &Rect, title: &str, value: &str, part: Option<f32>, shown: f32) {
         unsafe {
-            self.rounded(place, 14.0, BOX, shown);
+            self.rounded(place, 14.0, WHITE, BOX * shown);
             let line = Rect::new(place.x + 14.0, place.y + 12.0, place.w - 28.0, 20.0);
             self.text(title, &self.fonts.body, &line, 0.6 * shown);
             let end = DWRITE_TEXT_ALIGNMENT_TRAILING;
@@ -637,8 +664,8 @@ impl Surface {
                 Some(spot) => format!("Showing {}", spot.name()),
                 None => "No city chosen yet".into(),
             };
-            self.text(&spot, &self.fonts.body, &layout::SPOT, 0.5 * shown);
-            self.pill(&layout::CITY_BOX, [0.13; 3], shown);
+            self.text(&spot, &self.fonts.body, &layout::SPOT, 0.65 * shown);
+            self.pill(&layout::CITY_BOX, WHITE, 0.13 * shown);
             let hint = "City, then Enter";
             self.field(&scene.weather.query, Page::Settings, hint, scene, shown)?;
             match &scene.weather.found {
@@ -650,7 +677,7 @@ impl Surface {
                     for (row, city) in cities.iter().enumerate() {
                         let place = layout::found(row);
                         if hot(Hit::Found(row)) {
-                            self.rounded(&place, 7.0, [0.2; 3], shown);
+                            self.rounded(&place, 7.0, WHITE, 0.2 * shown);
                         }
                         let text = match city.region.as_str() {
                             "" => city.name.clone(),
@@ -664,20 +691,20 @@ impl Surface {
             let here = scene.settings.spot == Some(Spot::Here);
             let lit = hot(Hit::MyLocation) || here;
             self.button("My location", &layout::MY_LOCATION, lit, shown);
-            self.text("Cities: GeoNames", &self.fonts.small, &layout::CREDIT, 0.3 * shown);
+            self.text("Cities: GeoNames", &self.fonts.small, &layout::CREDIT, 0.5 * shown);
 
             self.text("Pages", &self.fonts.title, &layout::PAGES_TITLE, shown);
             let note = "Click hides, drag moves";
             let end = DWRITE_TEXT_ALIGNMENT_TRAILING;
-            self.aligned(note, &self.fonts.small, &layout::PAGES_NOTE, 0.45 * shown, end);
+            self.aligned(note, &self.fonts.small, &layout::PAGES_NOTE, 0.6 * shown, end);
             for (index, (page, visible)) in scene.settings.pages.iter().enumerate() {
                 let place = layout::chip(index);
                 let tint = match (hot(Hit::Chip(index)), visible) {
-                    (true, _) => [0.32; 3],
-                    (_, true) => [0.19; 3],
-                    _ => [0.07; 3],
+                    (true, _) => 0.32,
+                    (_, true) => 0.19,
+                    _ => 0.07,
                 };
-                self.pill(&place, tint, shown);
+                self.pill(&place, WHITE, tint * shown);
                 let opacity = if *visible { shown } else { 0.35 * shown };
                 self.centered(page.name(), &self.fonts.small, &place, opacity);
             }
@@ -698,7 +725,7 @@ impl Surface {
             };
             if items.is_empty() {
                 self.centered(title, &self.fonts.title, &layout::EMPTY_TITLE, shown);
-                self.centered(empty, &self.fonts.body, &layout::EMPTY_NOTE, 0.5 * shown);
+                self.centered(empty, &self.fonts.body, &layout::EMPTY_NOTE, 0.65 * shown);
                 return Ok(());
             }
             let full = format!("Full, {MOST} is the most it holds");
@@ -712,7 +739,7 @@ impl Surface {
                     continue;
                 }
                 if scene.hot == Some(Hit::Item(index)) {
-                    self.rounded(&place.grow(-1.0), 10.0, [0.2; 3], shown);
+                    self.rounded(&place.grow(-1.0), 10.0, WHITE, 0.2 * shown);
                 }
                 let side = layout::ICON;
                 let icon = Rect::new(place.x + (place.w - side) / 2.0, place.y + 6.0, side, side);
@@ -741,7 +768,7 @@ impl Surface {
             if clips.is_empty() {
                 let note = "Copied texts and images show up here. Scan text reads the screen.";
                 self.centered("Clipboard", &self.fonts.title, &layout::EMPTY_TITLE, shown);
-                self.centered(note, &self.fonts.body, &layout::EMPTY_NOTE, 0.5 * shown);
+                self.centered(note, &self.fonts.body, &layout::EMPTY_NOTE, 0.65 * shown);
                 return Ok(());
             }
             let note = if scene.history.copied { "Copied" } else { "Click to copy again" };
@@ -754,8 +781,8 @@ impl Surface {
                     continue;
                 }
                 let card = place.grow(-3.0);
-                let tint = if scene.hot == Some(Hit::Item(index)) { [0.2; 3] } else { [0.11; 3] };
-                self.rounded(&card, 10.0, tint, shown);
+                let tint = if scene.hot == Some(Hit::Item(index)) { 0.2 } else { 0.11 };
+                self.rounded(&card, 10.0, WHITE, tint * shown);
                 let inside = card.grow(-6.0);
                 if let Some(preview) = &clip.preview {
                     let (w, h) = (preview.width as f32, preview.height as f32);
@@ -825,7 +852,7 @@ impl Surface {
             let ready = if assistant.question.is_blank() { 0.35 } else { 1.0 };
             self.icon('\u{E724}', &self.fonts.icon, &layout::SEND, WHITE, ready * shown);
             self.pill(&layout::RULE, WHITE, 0.12 * shown);
-            self.text("Gemini · Enter to send", &self.fonts.body, &layout::HINT, 0.45 * shown);
+            self.text("Gemini · Enter to send", &self.fonts.body, &layout::HINT, 0.6 * shown);
 
             let Some(turn) = assistant.turns.last() else { return Ok(()) };
             self.target.PushAxisAlignedClip(&bounds(&layout::ANSWER), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -834,7 +861,7 @@ impl Surface {
             let asked = self.paragraph(&turn.question, &self.fonts.time, 280.0, 24.0, false)?;
             let width = measured(&asked)?.width + 22.0;
             let bubble = Rect::new(area.x + area.w - width, top, width, 26.0);
-            self.pill(&bubble, [0.17; 3], shown);
+            self.pill(&bubble, WHITE, 0.17 * shown);
             self.brush.SetColor(&color(WHITE, shown));
             self.put(&asked, bubble.x + 11.0, top + 1.0);
             let (text, opacity) = reply(turn, &turn.answer, "Thinking…");
@@ -858,7 +885,7 @@ impl Surface {
             let answer = assistant.translation.as_ref().map_or("", |turn| turn.answer.as_str());
             let (language, translated) = split_translation(answer);
             for place in [&layout::SOURCE_PILL, &layout::TARGET_PILL] {
-                self.pill(place, [0.11; 3], shown);
+                self.pill(place, WHITE, 0.11 * shown);
             }
             let source = language.unwrap_or("Detect language");
             self.centered(source, &self.fonts.body, &layout::SOURCE_PILL, shown);
@@ -872,7 +899,7 @@ impl Surface {
                 self.icon(glyph, &self.fonts.small_icon, place, WHITE, opacity * shown);
             }
             for place in [&layout::SOURCE_BOX, &layout::RESULT_BOX] {
-                self.rounded(place, 12.0, BOX, shown);
+                self.rounded(place, 12.0, WHITE, BOX * shown);
             }
             self.field(&assistant.source, Page::Translate, "Type or paste text", scene, shown)?;
             let count = format!("{} / {}", assistant.source.len(), assistant.source.limit());
@@ -880,7 +907,7 @@ impl Surface {
                 &count,
                 &self.fonts.body,
                 &layout::COUNTER,
-                0.4 * shown,
+                0.6 * shown,
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
             );
             if let Some(turn) = &assistant.translation {
@@ -900,7 +927,7 @@ impl Surface {
                 "Enter to translate · Shift+Enter for a new line",
                 &self.fonts.body,
                 &layout::TRANSLATE_HINT,
-                0.45 * shown,
+                0.6 * shown,
             );
             Ok(())
         }
@@ -918,7 +945,7 @@ impl Surface {
         unsafe {
             if editor.len() == 0 {
                 let line = Rect { h: 24.0_f32.min(place.h), ..place };
-                self.text(hint, &self.fonts.time, &line, 0.4 * shown);
+                self.text(hint, &self.fonts.time, &line, 0.6 * shown);
             }
             let (text, caret, shift) = self.field_text(editor, page, &place)?;
             let area = place.grow(2.0);
@@ -1023,7 +1050,7 @@ impl Surface {
 
     unsafe fn button(&self, text: &str, place: &Rect, hot: bool, shown: f32) {
         unsafe {
-            self.pill(place, if hot { [0.32; 3] } else { [0.19; 3] }, shown);
+            self.pill(place, WHITE, if hot { 0.32 } else { 0.19 } * shown);
             self.centered(text, &self.fonts.body, place, shown);
         }
     }
@@ -1076,7 +1103,7 @@ impl Surface {
                     self.target.FillRoundedRectangle(&rounded, brush);
                 }
                 None => {
-                    self.brush.SetColor(&color([0.16; 3], opacity));
+                    self.brush.SetColor(&color(WHITE, 0.16 * opacity));
                     self.target.FillRoundedRectangle(&rounded, &self.brush);
                     let shown = ((scene.open - 0.45) / 0.5).clamp(0.0, 1.0);
                     let font = self.fonts.large_icon.clone();
@@ -1214,7 +1241,7 @@ impl Surface {
     ) -> Result<()> {
         unsafe {
             self.text(&track.title, &self.fonts.title, &places.title, shown);
-            self.text(&track.artist, &self.fonts.body, &places.artist, 0.5 * shown);
+            self.text(&track.artist, &self.fonts.body, &places.artist, 0.65 * shown);
 
             if let Some((position, duration)) = track.progress(Instant::now()) {
                 let part = scene.seeking.unwrap_or((position / duration) as f32);
