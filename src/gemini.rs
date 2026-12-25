@@ -3,7 +3,13 @@ use windows::core::{HSTRING, Result};
 
 use crate::http::{self, Server};
 
-const MODEL: &str = "gemini-flash-latest";
+pub struct Model {
+    name: &'static str,
+    thinking: &'static str,
+}
+
+pub const CAREFUL: Model = Model { name: "gemini-flash-latest", thinking: "LOW" };
+pub const FAST: Model = Model { name: "gemini-3.5-flash-lite", thinking: "MINIMAL" };
 const HOST: &str = "generativelanguage.googleapis.com";
 
 pub fn server() -> Server {
@@ -26,11 +32,12 @@ pub fn check(server: &Server, key: &str) -> std::result::Result<(), String> {
 
 pub fn stream(
     server: &Server,
+    model: &Model,
     key: &str,
     body: &str,
     on_text: &mut dyn FnMut(String),
 ) -> std::result::Result<(), String> {
-    let path = format!("/v1beta/models/{MODEL}:streamGenerateContent?alt=sse");
+    let path = format!("/v1beta/models/{}:streamGenerateContent?alt=sse", model.name);
     let mut events = Events::default();
     let mut raw = Vec::new();
     let mut answered = false;
@@ -59,7 +66,7 @@ pub fn stream(
     }
 }
 
-pub fn body(system: &str, turns: &[(&str, &str)]) -> String {
+pub fn body(model: &Model, system: &str, turns: &[(&str, &str)]) -> String {
     let contents: Vec<String> = turns
         .iter()
         .map(|(role, text)| {
@@ -67,9 +74,10 @@ pub fn body(system: &str, turns: &[(&str, &str)]) -> String {
         })
         .collect();
     format!(
-        r#"{{"systemInstruction":{{"parts":[{{"text":{}}}]}},"contents":[{}],"generationConfig":{{"thinkingConfig":{{"thinkingLevel":"LOW"}}}}}}"#,
+        r#"{{"systemInstruction":{{"parts":[{{"text":{}}}]}},"contents":[{}],"generationConfig":{{"thinkingConfig":{{"thinkingLevel":{}}}}}}}"#,
         quote(system),
-        contents.join(",")
+        contents.join(","),
+        quote(model.thinking)
     )
 }
 
@@ -174,12 +182,17 @@ mod tests {
         let (server, seen) =
             serve("200 OK", vec![all[..30].to_vec(), all[30..cut].to_vec(), all[cut..].to_vec()]);
         let mut answer = Vec::new();
-        let body = body("Be brief", &[("user", "Say \"hi\"\n")]);
-        assert_eq!(stream(&server, "test-key", &body, &mut |text| answer.push(text)), Ok(()));
+        let body = body(&FAST, "Be brief", &[("user", "Say \"hi\"\n")]);
+        assert_eq!(
+            stream(&server, &FAST, "test-key", &body, &mut |text| answer.push(text)),
+            Ok(())
+        );
         assert_eq!(answer, ["Good ", "day 😀"]);
         let request = seen.join().unwrap();
         assert!(request.contains("x-goog-api-key: test-key"));
         assert!(!request.lines().next().unwrap().contains("test-key"));
+        assert!(request.starts_with("POST /v1beta/models/gemini-3.5-flash-lite:stream"));
+        assert!(request.contains(r#""thinkingLevel":"MINIMAL""#));
         assert!(request.contains(r#"{"text":"Say \"hi\"\n"}"#));
     }
 
@@ -193,7 +206,7 @@ mod tests {
     #[test]
     fn used_up_limit_is_explained() {
         let (server, _) = serve("429 Too Many Requests", vec![b"{}".to_vec()]);
-        let result = stream(&server, "x", "{}", &mut |_| {});
+        let result = stream(&server, &CAREFUL, "x", "{}", &mut |_| {});
         assert_eq!(result, Err("The Gemini limit is used up. Try again later.".into()));
     }
 

@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::fmt::Write;
+use std::sync::OnceLock;
 
 use windows::Win32::Networking::WinHttp::*;
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
@@ -49,6 +50,22 @@ impl Drop for Handle {
     }
 }
 
+fn session() -> *mut c_void {
+    static SESSION: OnceLock<usize> = OnceLock::new();
+    let open = || unsafe {
+        let session = WinHttpOpen(
+            w!("Inlet"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        let _ = WinHttpSetTimeouts(session, RESOLVE_MS, RESOLVE_MS, RESOLVE_MS, ANSWER_MS);
+        session as usize
+    };
+    *SESSION.get_or_init(open) as *mut c_void
+}
+
 pub fn send(
     server: &Server,
     method: &str,
@@ -58,16 +75,9 @@ pub fn send(
     on_bytes: &mut dyn FnMut(&[u8]),
 ) -> Result<u32> {
     unsafe {
-        let session = Handle::new(WinHttpOpen(
-            w!("Inlet"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        ))?;
-        WinHttpSetTimeouts(session.0, RESOLVE_MS, RESOLVE_MS, RESOLVE_MS, ANSWER_MS)?;
+        let session = session();
         let host = HSTRING::from(server.host);
-        let connection = Handle::new(WinHttpConnect(session.0, &host, server.port, 0))?;
+        let connection = Handle::new(WinHttpConnect(session, &host, server.port, 0))?;
         let flags = if server.secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
         let request = Handle::new(WinHttpOpenRequest(
             connection.0,
@@ -145,6 +155,19 @@ pub mod tests {
             String::from_utf8_lossy(&request).to_string()
         });
         (Server { host: "127.0.0.1", port, secure: false }, seen)
+    }
+
+    #[test]
+    #[ignore = "needs the internet"]
+    fn the_second_request_reuses_the_connection() {
+        let server = Server { host: "generativelanguage.googleapis.com", port: 443, secure: true };
+        let times = [(); 3].map(|_| {
+            let start = std::time::Instant::now();
+            assert_eq!(send(&server, "GET", "/v1beta/models", "", "", &mut |_| {}).unwrap(), 403);
+            start.elapsed().as_millis()
+        });
+        println!("{times:?} ms");
+        assert!(times[1] < times[0] && times[2] < times[0], "{times:?}");
     }
 
     #[test]

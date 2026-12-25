@@ -144,11 +144,12 @@ impl Assistant {
             talk.extend([("user", turn.question.as_str()), ("model", turn.answer.as_str())]);
         }
         talk.push(("user", &question));
-        let body = gemini::body(ASK_RULES, &talk);
+        let body = gemini::body(&gemini::CAREFUL, ASK_RULES, &talk);
         self.turns.push(Turn { question, answer: String::new(), status: Status::Waiting });
         self.scroll = 0.0;
-        self.ask_job =
-            self.start(move |on_text| gemini::stream(&gemini::server(), &key, &body, on_text));
+        self.ask_job = self.start(move |on_text| {
+            gemini::stream(&gemini::server(), &gemini::CAREFUL, &key, &body, on_text)
+        });
     }
 
     pub fn translate(&mut self) {
@@ -164,11 +165,12 @@ impl Assistant {
              line and the translation on the lines after it. Write nothing else.",
             LANGUAGES[self.target]
         );
-        let body = gemini::body(&rules, &[("user", &question)]);
+        let body = gemini::body(&gemini::FAST, &rules, &[("user", &question)]);
         self.translation = Some(Turn { question, answer: String::new(), status: Status::Waiting });
         self.translation_scroll = 0.0;
-        self.translate_job =
-            self.start(move |on_text| gemini::stream(&gemini::server(), &key, &body, on_text));
+        self.translate_job = self.start(move |on_text| {
+            gemini::stream(&gemini::server(), &gemini::FAST, &key, &body, on_text)
+        });
     }
 
     pub fn change_target(&mut self, step: usize) {
