@@ -52,5 +52,6 @@ Everything else stays on the computer. The clipboard history is kept only in mem
 
 - Lyrics come from LRCLIB, a free public collection. A song can have lyrics in its player and still be missing there.
 - Runs on the main monitor only.
-- Previous and next for videos in a browser tab depend on what the browser reports to Windows.
+- Previous and next work in a browser tab only when the page offers them. YouTube does not, so there the two buttons stay dim. Play, pause and seeking work.
+- Deezer comes first when several programs play. While it is paused, the notch shows what plays now.
 - Text recognition reads the languages installed in Windows.

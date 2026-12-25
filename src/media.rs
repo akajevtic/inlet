@@ -102,6 +102,7 @@ impl Media {
                 events: own_events,
                 shared: own_shared,
                 session: None,
+                others: Vec::new(),
                 player: Player::default(),
             };
             worker.run(inbox)
@@ -131,6 +132,7 @@ struct Worker {
     events: Sender<Event>,
     shared: Arc<Mutex<Snapshot>>,
     session: Option<Attached>,
+    others: Vec<(Session, i64)>,
     player: Player,
 }
 
@@ -167,7 +169,9 @@ impl Worker {
                     Event::State => state = true,
                 }
             }
-            if session && let Some(manager) = &manager {
+            if let Some(manager) = &manager
+                && (session || state && self.is_outdated(manager))
+            {
                 self.attach(manager);
             } else {
                 if track {
@@ -188,17 +192,40 @@ impl Worker {
         }
     }
 
+    fn is_outdated(&self, manager: &Manager) -> bool {
+        let attached = self.session.as_ref().map(|attached| id(&attached.session));
+        choose(manager).is_ok_and(|session| Some(id(&session)) != attached)
+    }
+
     fn attach(&mut self, manager: &Manager) {
         if let Some(old) = self.session.take() {
             let _ = old.session.RemoveMediaPropertiesChanged(old.properties);
             let _ = old.session.RemovePlaybackInfoChanged(old.playback);
             let _ = old.session.RemoveTimelinePropertiesChanged(old.timeline);
         }
+        for (session, playback) in self.others.drain(..) {
+            let _ = session.RemovePlaybackInfoChanged(playback);
+        }
         self.session = choose(manager).and_then(|session| self.subscribe(session)).ok();
+        self.others = self.watch_others(manager).unwrap_or_default();
         self.shared.lock().unwrap().track = None;
         self.read_track();
         self.read_state();
         self.read_volume();
+    }
+
+    fn watch_others(&self, manager: &Manager) -> Result<Vec<(Session, i64)>> {
+        let attached = self.session.as_ref().map(|attached| id(&attached.session));
+        let watch = |session: Session| {
+            let events = self.events.clone();
+            let playback = session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = events.send(Event::State);
+                Ok(())
+            }));
+            Some((session, playback.ok()?))
+        };
+        let others = manager.GetSessions()?.into_iter();
+        Ok(others.filter(|session| Some(id(session)) != attached).filter_map(watch).collect())
     }
 
     fn subscribe(&self, session: Session) -> Result<Attached> {
@@ -340,18 +367,31 @@ impl Worker {
 
 fn choose(manager: &Manager) -> Result<Session> {
     let sessions: Vec<Session> = manager.GetSessions()?.into_iter().collect();
-    let names: Vec<String> = sessions
-        .iter()
-        .map(|session| session.SourceAppUserModelId().unwrap_or_default().to_string_lossy())
-        .collect();
-    match favorite(&names) {
+    let players: Vec<(String, bool)> =
+        sessions.iter().map(|session| (id(session), is_playing(session))).collect();
+    let current = manager.GetCurrentSession();
+    match pick(&players, current.as_ref().map(id).unwrap_or_default().as_str()) {
         Some(index) => Ok(sessions[index].clone()),
-        None => manager.GetCurrentSession(),
+        None => current,
     }
 }
 
-fn favorite(names: &[String]) -> Option<usize> {
-    names.iter().position(|name| name.to_lowercase().contains(FAVORITE_PLAYER))
+fn pick(players: &[(String, bool)], current: &str) -> Option<usize> {
+    let favorite =
+        players.iter().position(|(name, _)| name.to_lowercase().contains(FAVORITE_PLAYER))?;
+    let current = players.iter().position(|(name, playing)| *playing && name == current);
+    current.filter(|_| !players[favorite].1).or(Some(favorite))
+}
+
+fn id(session: &Session) -> String {
+    session.SourceAppUserModelId().unwrap_or_default().to_string_lossy()
+}
+
+fn is_playing(session: &Session) -> bool {
+    session
+        .GetPlaybackInfo()
+        .and_then(|info| info.PlaybackStatus())
+        .is_ok_and(|status| status == Status::Playing)
 }
 
 unsafe fn decode(stream: &IStream, size: u32) -> Result<Art> {
@@ -463,11 +503,18 @@ mod tests {
     }
 
     #[test]
-    fn deezer_comes_first() {
-        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
-        assert_eq!(favorite(&names(&["Brave", "com.deezer.deezer-desktop"])), Some(1));
-        assert_eq!(favorite(&names(&["Deezer.exe", "Brave"])), Some(0));
-        assert_eq!(favorite(&names(&["Brave", "Spotify"])), None);
+    fn deezer_comes_first_unless_something_else_plays() {
+        let pick = |players: &[(&str, bool)], current| {
+            let players: Vec<_> =
+                players.iter().map(|(name, playing)| (name.to_string(), *playing)).collect();
+            pick(&players, current)
+        };
+        let deezer = "com.deezer.deezer-desktop";
+        assert_eq!(pick(&[("Brave", true), (deezer, true)], "Brave"), Some(1));
+        assert_eq!(pick(&[("Brave", true), (deezer, false)], "Brave"), Some(0));
+        assert_eq!(pick(&[("Brave", false), (deezer, false)], "Brave"), Some(1));
+        assert_eq!(pick(&[("Deezer.exe", false), ("Brave", true)], "Deezer.exe"), Some(0));
+        assert_eq!(pick(&[("Brave", true), ("Spotify", false)], "Brave"), None);
     }
 
     #[test]

@@ -79,3 +79,18 @@ Same method, with the widgets, calendar, system and settings pages, weather and 
 | Text recognition of two lines | 0.1 s |
 
 Weather and the city search were tested with the real services and with London. "My location" is not tested. The battery views were drawn with made-up values, because the target PC has no battery.
+
+## Version 0.1.3
+
+Taken on 2026-12-25 with the same method, then a pass over the shown pages with the real mouse, Deezer, weather and one real translation.
+
+| | Result |
+|---|---|
+| Memory collapsed | 6.8 to 9.8 MB |
+| Memory expanded | 8.8 MB |
+| Memory after visiting every shown page | 13.3 MB |
+| Delay, median and worst | 72 ms, 84 ms |
+| Translation after the last key | 1.3 s, of which 0.6 s is the wait for a pause |
+| Exit from the tray | notch gone after 3 ms, program ended after 18 ms |
+
+Files were dragged in and out with File Explorer while the notch was away from its usual place. A 15 minute timer ran to its end and its sound was measured at the sound device. YouTube in Brave and Edge reports no previous or next to Windows. "My location", Ask with a real key and the start after a restart of Windows are not tested.

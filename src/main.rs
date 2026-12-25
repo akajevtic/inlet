@@ -177,6 +177,8 @@ struct App {
     hover: Hover,
     open: Spring,
     wide: Spring,
+    tints: (render::Tint, render::Tint),
+    fade: Spring,
     scale: f32,
     area: layout::Rect,
     share: (f32, f32),
@@ -252,6 +254,8 @@ impl App {
             hover: Hover::default(),
             open: Spring::default(),
             wide: Spring::default(),
+            tints: (render::tint(None), render::tint(None)),
+            fade: Spring::default(),
             scale,
             area,
             share: layout::HOME,
@@ -795,8 +799,14 @@ impl App {
         let seconds =
             if self.animating { self.last_frame.elapsed().as_secs_f32() } else { 1.0 / 120.0 };
         self.last_frame = Instant::now();
-        let mut springs =
-            [&mut self.open, &mut self.wide, &mut self.width, &mut self.height, &mut self.line];
+        let mut springs = [
+            &mut self.open,
+            &mut self.wide,
+            &mut self.width,
+            &mut self.height,
+            &mut self.line,
+            &mut self.fade,
+        ];
         self.animating = springs.iter().any(|spring| !spring.settled());
         if self.animating {
             let animated = animations_enabled();
@@ -820,6 +830,7 @@ impl App {
         let scene = Scene {
             open: self.open.value(),
             wide: self.wide.value(),
+            tint: self.tint(),
             snapshot: &self.snapshot,
             hot: self.hot,
             seeking: match self.drag {
@@ -950,8 +961,24 @@ impl App {
             self.snapshot.volume = volume;
         }
         self.wide.set_target(if self.snapshot.track.is_some() { 1.0 } else { 0.0 });
+        let tint = render::tint(self.snapshot.track.as_ref());
+        if tint != self.tints.1 {
+            self.tints = (self.tint(), tint);
+            self.fade = Spring::default();
+            self.fade.set_target(1.0);
+        }
         self.follow_lyrics();
         self.dirty = true;
+    }
+
+    fn tint(&self) -> render::Tint {
+        let (from, to) = &self.tints;
+        let part = self.fade.value().clamp(0.0, 1.0);
+        std::array::from_fn(|shade| {
+            std::array::from_fn(|channel| {
+                layout::mix(from[shade][channel], to[shade][channel], part)
+            })
+        })
     }
 
     fn press(&mut self, at: POINT) {

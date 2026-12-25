@@ -57,7 +57,15 @@ const MONTHS: [&str; 12] = [
     "December",
 ];
 
+pub type Tint = [[f32; 3]; 3];
+
+pub fn tint(track: Option<&Track>) -> Tint {
+    let art = track.and_then(|track| track.art.as_ref());
+    art.map_or([BLACK, DUSK[0], DUSK[1]], |art| [art.accent, art.shades[0], art.shades[1]])
+}
+
 pub struct Scene<'a> {
+    pub tint: Tint,
     pub open: f32,
     pub wide: f32,
     pub snapshot: &'a Snapshot,
@@ -230,8 +238,7 @@ impl Surface {
 
     unsafe fn backdrop(&self, body: &Rect, scene: &Scene) -> Result<ID2D1LinearGradientBrush> {
         let open = scene.open.clamp(0.0, 1.0);
-        let art = scene.snapshot.track.as_ref().and_then(|track| track.art.as_ref());
-        let [first, last] = art.map_or(DUSK, |art| art.shades);
+        let [_, first, last] = scene.tint;
         let middle = [0, 1, 2].map(|channel| 0.25 * (first[channel] + last[channel]));
         let stops = [(0.0, first), (0.55, middle), (1.0, last)].map(|(position, shade)| {
             let shade = shade.map(|channel| channel * open);
@@ -311,7 +318,7 @@ impl Surface {
 
             if let Some(track) = track {
                 let player = scene.page.player();
-                self.glow(track, body, (1.0 - scene.open) * scene.wide)?;
+                self.glow(scene.tint[0], body, (1.0 - scene.open) * scene.wide)?;
                 self.album(track, body, origin, scene, stays(player.is_some()))?;
                 self.bars(track, body, origin, scene, stays(scene.page == Page::Music));
             }
@@ -1143,13 +1150,13 @@ impl Surface {
         }
     }
 
-    unsafe fn glow(&self, track: &Track, body: &Rect, strength: f32) -> Result<()> {
-        let Some(art) = track.art.as_ref().filter(|_| strength > 0.01) else {
+    unsafe fn glow(&self, accent: [f32; 3], body: &Rect, strength: f32) -> Result<()> {
+        if strength <= 0.01 {
             return Ok(());
-        };
+        }
         unsafe {
             let stops = [(0.3, 0.0), (1.0, 0.45 * strength.min(1.0))].map(|(position, opacity)| {
-                D2D1_GRADIENT_STOP { position, color: color(art.accent, opacity) }
+                D2D1_GRADIENT_STOP { position, color: color(accent, opacity) }
             });
             let stops = self.target.CreateGradientStopCollection(
                 &stops,
