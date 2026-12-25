@@ -9,7 +9,7 @@ pub fn load<T>(name: &str, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
 }
 
 pub fn save(name: &str, text: &str) -> io::Result<()> {
-    save_to(&vault::place(name)?, text)
+    replace(&vault::place(name)?, text)
 }
 
 fn load_from<T>(path: &Path, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
@@ -24,7 +24,7 @@ fn load_from<T>(path: &Path, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
     parsed
 }
 
-fn save_to(path: &Path, text: &str) -> io::Result<()> {
+pub fn replace(path: &Path, text: &str) -> io::Result<()> {
     let fresh = path.with_extension("new");
     fs::write(&fresh, text)?;
     fs::rename(fresh, path)
@@ -42,8 +42,8 @@ mod tests {
         let parse = |text: &str| text.parse::<u32>().ok();
         assert_eq!(load_from(&path, parse), None);
         assert!(!folder.join("list.damaged.txt").exists());
-        save_to(&path, "7").unwrap();
-        save_to(&path, "8").unwrap();
+        replace(&path, "7").unwrap();
+        replace(&path, "8").unwrap();
         assert_eq!(load_from(&path, parse), Some(8));
         fs::write(&path, [0xFF, 0xFE]).unwrap();
         assert_eq!(load_from(&path, parse), None);

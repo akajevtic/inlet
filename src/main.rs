@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod agents;
 mod assistant;
 mod clipboard;
 mod clock;
@@ -8,14 +9,17 @@ mod editor;
 mod files;
 mod gemini;
 mod history;
+mod hooks;
 mod hover;
 mod http;
+mod json;
 mod layout;
 mod lyrics;
 mod media;
 mod motion;
 mod picture;
 mod render;
+mod report;
 mod screen;
 mod settings;
 mod startup;
@@ -39,6 +43,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{OleInitialize, RevokeDragDrop};
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -52,6 +57,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Result, w};
 
+use agents::{Agents, News};
 use assistant::{Assistant, Key, WM_ASSISTANT, split_translation};
 use clock::{Clocks, ZONES};
 use editor::{Editor, Move};
@@ -63,6 +69,7 @@ use lyrics::{Lyrics, WM_LYRICS};
 use media::{Command, Media, Snapshot, WM_MEDIA};
 use motion::Spring;
 use render::{Scene, Surface};
+use report::Report;
 use screen::WM_SCREEN;
 use settings::{Card, Settings, Spot};
 use system::Monitor;
@@ -159,6 +166,10 @@ struct App {
     was_down: bool,
     through: bool,
     assistant: Assistant,
+    agents: Agents,
+    news: Option<News>,
+    bubble: Spring,
+    called: Option<layout::Rect>,
     page: Page,
     reach: (f32, f32),
     width: Spring,
@@ -239,6 +250,10 @@ impl App {
             was_down: false,
             through: true,
             assistant: Assistant::new(hwnd),
+            agents: Agents::default(),
+            news: None,
+            bubble: Spring::default(),
+            called: None,
             page: Page::Music,
             reach: Page::Music.size(),
             width,
@@ -517,7 +532,7 @@ impl App {
         }
     }
 
-    fn watch_for_files(&mut self, inside: bool) {
+    fn watch_for_files(&mut self, inside: bool, at: POINT) {
         let down = button_down();
         if down && !self.was_down {
             self.pressed_outside = !inside;
@@ -531,7 +546,7 @@ impl App {
         }
         if !(down && inside && self.pressed_outside) {
             self.carried_since = None;
-            return self.let_through(true);
+            return self.let_through(!self.on_bubble(at));
         }
         let since = *self.carried_since.get_or_insert_with(Instant::now);
         self.let_through(since.elapsed().as_millis() < CATCH_MS);
@@ -549,6 +564,9 @@ impl App {
             self.stop_typing();
         }
         self.monitor.rest();
+        if page == Page::Agents {
+            self.agents.look();
+        }
         self.follow_widgets();
         self.scroll = 0.0;
         self.history.copied = false;
@@ -596,6 +614,32 @@ impl App {
             }
             self.dirty = true;
         }
+    }
+
+    fn follow_agents(&mut self) {
+        if self.is_open() && self.page == Page::Agents {
+            self.agents.seen();
+        }
+        let news = self.agents.news(Instant::now()).cloned();
+        self.bubble.set_target(if news.is_some() { 1.0 } else { 0.0 });
+        if news.is_some() && news != self.news {
+            self.news = news;
+            self.dirty = true;
+        }
+    }
+
+    fn on_bubble(&self, at: POINT) -> bool {
+        let (x, y) = self.pointer(at);
+        self.bubble.target() > 0.5 && self.surface.bubble.is_some_and(|place| place.contains(x, y))
+    }
+
+    fn answer_call(&mut self) {
+        self.called = self.surface.bubble;
+        self.hover.hold_open();
+        if !self.is_open() {
+            self.set_open(true);
+        }
+        self.turn_to(Page::Agents);
     }
 
     fn count_down(&mut self) {
@@ -791,8 +835,11 @@ impl App {
             self.typing = false;
             self.dirty = true;
         }
-        let inside = self.covers(at) && !self.choosing;
-        self.watch_for_files(inside);
+        self.follow_agents();
+        let (x, y) = self.pointer(at);
+        self.called = self.called.filter(|place| place.contains(x, y));
+        let inside = (self.covers(at) || self.called.is_some()) && !self.choosing;
+        self.watch_for_files(inside, at);
         let held = self.drag.is_some() || self.selecting || self.typing || self.lifted.is_some();
         let pressed = held || (!self.is_open() && button_down());
         if let Some(open) = self.hover.update(now_ms, inside, (at.x, at.y), pressed) {
@@ -832,6 +879,7 @@ impl App {
             &mut self.height,
             &mut self.line,
             &mut self.fade,
+            &mut self.bubble,
         ];
         self.animating = springs.iter().any(|spring| !spring.settled());
         if self.animating {
@@ -883,6 +931,9 @@ impl App {
             weather: &self.weather,
             clocks: &self.clocks,
             monitor: &self.monitor,
+            agents: &self.agents,
+            bubble: self.bubble.value(),
+            news: self.news.as_ref(),
         };
         if self.surface.present(self.hwnd, &self.area, self.share, &scene).is_err()
             && let Ok(surface) = Surface::new(self.scale)
@@ -1023,6 +1074,9 @@ impl App {
     }
 
     fn press(&mut self, at: POINT) {
+        if self.on_bubble(at) {
+            return self.answer_call();
+        }
         let Some(hit) = self.hit(at).filter(|_| self.is_open()) else { return };
         self.dirty = true;
         match hit {
@@ -1054,6 +1108,7 @@ impl App {
                     SetCapture(self.hwnd);
                 }
             }
+            Hit::Connect(index) => self.agents.toggle(index),
             Hit::Send => self.submit(),
             Hit::NewChat => self.assistant.new_chat(),
             Hit::CopyAnswer => {
@@ -1334,6 +1389,24 @@ extern "system" fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPAR
                 app.list_changed();
             });
         }
+        WM_COPYDATA => {
+            let data = unsafe { (lparam.0 as *const COPYDATASTRUCT).as_ref() };
+            let Some(data) = data.filter(|data| data.dwData == report::MARK) else {
+                return LRESULT(0);
+            };
+            let (start, length) = (data.lpData as *const u8, data.cbData as usize);
+            if start.is_null() {
+                return LRESULT(0);
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(start, length) };
+            if let Some(report) = std::str::from_utf8(bytes).ok().and_then(Report::read) {
+                with_app(|app| {
+                    app.agents.receive(report, Instant::now());
+                    app.dirty = true;
+                });
+            }
+            return LRESULT(1);
+        }
         WM_WEATHER => {
             with_app(|app| {
                 app.weather.receive();
@@ -1378,6 +1451,18 @@ extern "system" fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPAR
 }
 
 fn main() -> Result<()> {
+    let mut words = std::env::args().skip(1);
+    match (words.next().as_deref(), words.next()) {
+        (Some("--report"), Some(agent)) => {
+            report::send(&agent);
+            return Ok(());
+        }
+        (Some("--disconnect"), _) => {
+            hooks::disconnect_all();
+            return Ok(());
+        }
+        _ => {}
+    }
     unsafe {
         let _single = CreateMutexW(None, false, w!("Inlet.SingleInstance"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {

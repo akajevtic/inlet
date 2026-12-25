@@ -64,6 +64,7 @@ pub enum Hit {
     MyLocation,
     Found(usize),
     Chip(usize),
+    Connect(usize),
     Grip,
 }
 
@@ -73,6 +74,7 @@ pub enum Page {
     Lyrics,
     Ask,
     Translate,
+    Agents,
     Focus,
     Shelf,
     Clipboard,
@@ -84,11 +86,12 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 12] = [
+    pub const ALL: [Page; 13] = [
         Page::Music,
         Page::Lyrics,
         Page::Ask,
         Page::Translate,
+        Page::Agents,
         Page::Focus,
         Page::Shelf,
         Page::Clipboard,
@@ -105,6 +108,7 @@ impl Page {
             Page::Lyrics => "Lyrics",
             Page::Ask => "Ask",
             Page::Translate => "Translate",
+            Page::Agents => "Agents",
             Page::Focus => "Focus",
             Page::Shelf => "Shelf",
             Page::Clipboard => "Clipboard",
@@ -204,6 +208,16 @@ pub const CLIP_NOTE: Rect = Rect::new(112.0, 14.0, 164.0, 22.0);
 pub const SLOTS: [Rect; 2] =
     [Rect::new(20.0, 18.0, 202.0, 146.0), Rect::new(234.0, 18.0, 202.0, 146.0)];
 pub const DROP_ZONES: [(Rect, Page); 2] = [(SLOTS[0], Page::Shelf), (SLOTS[1], Page::Launch)];
+
+pub const CONNECT: [Rect; 2] =
+    [Rect::new(156.0, 13.0, 144.0, 22.0), Rect::new(308.0, 13.0, 120.0, 22.0)];
+pub const BUBBLE_ROOM: f32 = 210.0;
+pub const BUBBLE: (f32, f32) = (200.0, 24.0);
+pub const BUBBLE_GAP: f32 = 8.0;
+
+pub fn agent(row: usize) -> Rect {
+    Rect::new(28.0, 44.0 + 24.0 * row as f32, 400.0, 24.0)
+}
 
 pub const WEATHER_TITLE: Rect = Rect::new(22.0, 13.0, 100.0, 22.0);
 pub const CITY_BOX: Rect = Rect::new(20.0, 60.0, 196.0, 26.0);
@@ -413,6 +427,7 @@ pub fn hit(page: Page, ready: bool, dots: usize, x: f32, y: f32) -> Option<Hit> 
         return row.or_else(index).or(field).or(here);
     }
     let buttons: &[(Rect, Hit)] = match page {
+        Page::Agents => &[(CONNECT[0], Hit::Connect(0)), (CONNECT[1], Hit::Connect(1))],
         Page::Shelf => &[(CLEAR, Hit::Clear)],
         Page::Clipboard => &[(CLEAR, Hit::Clear), (SCAN, Hit::Scan)],
         Page::Launch | Page::Widgets | Page::Calendar | Page::System | Page::Settings => &[],
@@ -449,8 +464,10 @@ pub fn time_text(seconds: f64) -> String {
 mod tests {
     use super::*;
 
+    const DOTS: usize = Page::ALL.len();
+
     fn on(page: Page, rect: Rect) -> Option<Hit> {
-        hit(page, true, 12, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+        hit(page, true, DOTS, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
     }
 
     fn center(rect: Rect) -> Option<Hit> {
@@ -468,15 +485,15 @@ mod tests {
 
     #[test]
     fn empty_area_hits_nothing() {
-        assert_eq!(hit(Page::Music, true, 12, 100.0, 150.0), None);
-        assert_eq!(hit(Page::Music, true, 12, 5.0, 5.0), None);
+        assert_eq!(hit(Page::Music, true, DOTS, 100.0, 150.0), None);
+        assert_eq!(hit(Page::Music, true, DOTS, 5.0, 5.0), None);
     }
 
     #[test]
     fn sliders_clamp_at_their_ends() {
-        assert_eq!(hit(Page::Music, true, 12, VOLUME.x - 5.0, VOLUME.y), Some(Hit::Volume(0.0)));
+        assert_eq!(hit(Page::Music, true, DOTS, VOLUME.x - 5.0, VOLUME.y), Some(Hit::Volume(0.0)));
         assert_eq!(
-            hit(Page::Music, true, 12, VOLUME.x + VOLUME.w + 5.0, VOLUME.y),
+            hit(Page::Music, true, DOTS, VOLUME.x + VOLUME.w + 5.0, VOLUME.y),
             Some(Hit::Volume(1.0))
         );
     }
@@ -489,8 +506,15 @@ mod tests {
         assert_eq!(on(Page::Translate, NEXT_LANGUAGE), Some(Hit::NextLanguage));
         for page in Page::ALL {
             for index in 0..Page::ALL.len() {
-                assert_eq!(on(page, dot(page, 12, index)), Some(Hit::Page(index)));
+                assert_eq!(on(page, dot(page, DOTS, index)), Some(Hit::Page(index)));
             }
+        }
+    }
+
+    #[test]
+    fn agents_are_connected_with_their_buttons() {
+        for (index, place) in CONNECT.into_iter().enumerate() {
+            assert_eq!(on(Page::Agents, place), Some(Hit::Connect(index)));
         }
     }
 
@@ -503,7 +527,7 @@ mod tests {
 
     #[test]
     fn focus_buttons_depend_on_the_timer() {
-        let at = |ready, rect: Rect| hit(Page::Focus, ready, 12, rect.x + 5.0, rect.y + 5.0);
+        let at = |ready, rect: Rect| hit(Page::Focus, ready, DOTS, rect.x + 5.0, rect.y + 5.0);
         for (place, minutes) in PRESETS {
             assert_eq!(at(false, place), Some(Hit::Start(minutes)));
         }
@@ -513,7 +537,7 @@ mod tests {
 
     #[test]
     fn without_a_key_only_key_buttons_work() {
-        let at = |rect: Rect| hit(Page::Ask, false, 12, rect.x + 5.0, rect.y + 5.0);
+        let at = |rect: Rect| hit(Page::Ask, false, DOTS, rect.x + 5.0, rect.y + 5.0);
         assert_eq!(at(PASTE_KEY), Some(Hit::PasteKey));
         assert_eq!(at(GET_KEY), Some(Hit::GetKey));
         assert_eq!(at(ASK_INPUT), None);
@@ -607,8 +631,10 @@ mod tests {
 
     #[test]
     fn everything_stays_above_the_dots() {
-        let edge = dot(Page::Settings, 12, 0).y;
-        for place in [chip(MOVABLE - 1), day(41), gauge(1, 0, true), zone(1, 2), MY_LOCATION] {
+        let edge = dot(Page::Settings, DOTS, 0).y;
+        for place in
+            [chip(MOVABLE - 1), agent(4), day(41), gauge(1, 0, true), zone(1, 2), MY_LOCATION]
+        {
             assert!(place.y + place.h <= edge, "{place:?}");
         }
         assert!(found(MOST_CITIES - 1).y + 20.0 <= MY_LOCATION.y);

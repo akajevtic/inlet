@@ -17,6 +17,7 @@ Made for Windows 11, 64-bit. Remove it in Windows Settings, under Apps. Your set
 - **Music:** cover, title, position and controls for the player Windows reports, and the volume of that program only
 - **Lyrics:** synced lyrics. While this page is chosen, the closed notch keeps the current and the next line on the screen. Without lyrics, or 10 seconds after a pause, it is the usual closed notch
 - **Ask** and **Translate:** Google Gemini with your own key
+- **Agents:** what Claude Code and Codex are doing, one row for each session. A small note next to the notch says when one is done or needs you. Click it to open the page
 - **Focus:** a timer that stays visible in the closed notch
 - **Shelf:** drop files, drag them out again later
 - **Clipboard:** recent texts and images, and "Scan text", which reads text from a part of the screen
@@ -25,6 +26,14 @@ Made for Windows 11, 64-bit. Remove it in Windows Settings, under Apps. Your set
 - **Calendar**, **System** and **Settings**
 
 Grab the open notch by its top part to move it. It is back at the top center after a restart. The tray icon hides it, starts it with Windows or closes it.
+
+## Agents
+
+Press "Connect" on the Agents page. Inlet then adds hooks to `~/.claude/settings.json` or `~/.codex/hooks.json`, which start `inlet.exe --report` at every step and tell the running Inlet about it. Everything else in the file stays as it is. "Disconnect" and the uninstaller take the hooks out again.
+
+Codex runs new hooks only after you approve them. Type `/hooks` in it once.
+
+Inlet only shows. Permissions are still given in the program that asks. If you move `inlet.exe`, press "Connect" again.
 
 ## Build
 
@@ -46,7 +55,7 @@ The setup is made by `installer\inlet.iss` with Inno Setup 6. Every push builds,
 - Lyrics sends the title, artist and length of the song to LRCLIB, only while the Lyrics page is the chosen one.
 - Weather sends the city coordinates, or your rounded location if you choose "My location", to MET Norway. The city search goes to Open-Meteo.
 
-Everything else stays on the computer. The clipboard history is kept only in memory.
+Everything else stays on the computer, also what the agents do. The clipboard history is kept only in memory.
 
 ## Known limits
 
@@ -54,4 +63,5 @@ Everything else stays on the computer. The clipboard history is kept only in mem
 - Runs on the main monitor only.
 - Previous and next work in a browser tab only when the page offers them. YouTube does not, so there the two buttons stay dim. Play, pause and seeking work.
 - Deezer comes first when several programs play. While it is paused, the notch shows what plays now.
+- Agents are followed only in Claude Code and Codex on this computer, not in a browser or in the cloud. After you allow something, the row says so when that step is finished.
 - Text recognition reads the languages installed in Windows.

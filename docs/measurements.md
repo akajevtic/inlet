@@ -94,3 +94,17 @@ Taken on 2026-12-25 with the same method, then a pass over the shown pages with 
 | Exit from the tray | notch gone after 3 ms, program ended after 18 ms |
 
 Files were dragged in and out with File Explorer while the notch was away from its usual place. A 15 minute timer ran to its end and its sound was measured at the sound device. YouTube in Brave and Edge reports no previous or next to Windows. "My location", Ask with a real key and the start after a restart of Windows are not tested.
+
+## Version 0.2.0
+
+Taken on 2026-12-25 with a release build that draws outside the screen and gets a made-up pointer and song.
+
+| | Result |
+|---|---|
+| Memory, private | 10.7 to 14.6 MB |
+| CPU collapsed, nothing playing | 0.00% |
+| CPU collapsed with music | 1.4 to 2.5% of one core |
+| CPU with the lyrics strip | 2 to 12% of one core, most while a line moves |
+| One report from an agent program | 11 to 24 ms |
+
+Claude Code 2.1.355 and Codex 0.162.1 ran with the hooks Inlet wrote, against a made-up model on the same computer. Start, tool and end of a task arrived from both. A permission question was only tried with a made-up report, and approving the hooks in Codex with `/hooks` was skipped with its command line switch.

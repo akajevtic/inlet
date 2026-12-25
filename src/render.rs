@@ -13,11 +13,13 @@ use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows::core::{HSTRING, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::agents::{Agents, News, State as Doing, age};
 use crate::assistant::{Assistant, Key, LANGUAGES, Status, Turn, split_translation};
 use crate::clock::{Clocks, first_day_of_week, month};
 use crate::editor::Editor;
 use crate::files::{Files, Look, MOST};
 use crate::history::{Content, History};
+use crate::hooks::{Agent, Link};
 use crate::layout::{self, Hit, Page, Player, Rect, mix};
 use crate::lyrics::{Line, Lyrics, State};
 use crate::media::{Art, Snapshot, Track};
@@ -27,7 +29,8 @@ use crate::system::{Monitor, rate_text};
 use crate::timer::Timer;
 use crate::weather::{Found, State as Sky, Weather};
 
-const CANVAS_WIDTH: f32 = layout::WIDEST.0 + 2.0 * layout::OVERSHOOT;
+const CANVAS_WIDTH: f32 = layout::WIDEST.0 + 2.0 * layout::OVERSHOOT + layout::BUBBLE_ROOM;
+const BODY_ROOM: f32 = layout::WIDEST.0 / 2.0 + layout::OVERSHOOT;
 const CANVAS_HEIGHT: f32 = layout::WIDEST.1 + layout::GAP + layout::OVERSHOOT;
 const DETACH: f32 = 0.25;
 const EMPTY_LINE: f32 = 19.0;
@@ -96,6 +99,9 @@ pub struct Scene<'a> {
     pub weather: &'a Weather,
     pub clocks: &'a Clocks,
     pub monitor: &'a Monitor,
+    pub agents: &'a Agents,
+    pub bubble: f32,
+    pub news: Option<&'a News>,
 }
 
 struct Fonts {
@@ -118,6 +124,8 @@ struct Fonts {
 
 pub struct Surface {
     scale: f32,
+    middle: f32,
+    pub bubble: Option<Rect>,
     dc: HDC,
     memory: HBITMAP,
     factory: ID2D1Factory,
@@ -174,6 +182,8 @@ impl Surface {
             let brush = target.CreateSolidColorBrush(&color(WHITE, 1.0), None)?;
             Ok(Self {
                 scale,
+                middle: BODY_ROOM,
+                bubble: None,
                 dc,
                 memory,
                 factory,
@@ -209,13 +219,25 @@ impl Surface {
         let corner = if attached { layout::OPEN_RADIUS * detached.min(1.0) } else { radius };
         let outline = if attached { detached.min(1.0) } else { 1.0 };
         let gap = layout::GAP * detached;
-        let body = Rect::new((CANVAS_WIDTH - width) / 2.0, gap, width, height);
         let there = layout::place(area, share, (width, height), gap);
+        let news = scene.news.filter(|_| scene.bubble > 0.0);
+        let bubble = news.map(|news| self.bubble_size(news));
+        let on_left = there.x - area.x >= layout::BUBBLE_ROOM;
+        self.middle = if on_left { CANVAS_WIDTH - BODY_ROOM } else { BODY_ROOM };
+        let body = Rect::new(self.middle - width / 2.0, gap, width, height);
+        let bubble = bubble.map(|width| {
+            let away = layout::BUBBLE_GAP + ear - 24.0 * (1.0 - scene.bubble);
+            let x = if on_left { body.x - away - width } else { body.x + body.w + away };
+            Rect::new(x, body.y + 3.0, width, layout::BUBBLE.1)
+        });
 
         unsafe {
             self.target.BeginDraw();
             self.target.Clear(Some(&color([0.0; 3], 0.0)));
             let shape = self.shape(&body, ear, corner, radius)?;
+            if let (Some(bubble), Some(news)) = (&bubble, news) {
+                self.bubble(bubble, news, scene.bubble.clamp(0.0, 1.0))?;
+            }
             self.target.FillGeometry(&shape, &self.backdrop(&body, scene)?, None);
             self.target.PushAxisAlignedClip(&bounds(&body), D2D1_ANTIALIAS_MODE_ALIASED);
             self.content(&body, scene)?;
@@ -226,9 +248,20 @@ impl Surface {
             }
             self.target.EndDraw(None, None)?;
 
-            let left = ((body.x - ear - 1.0) * self.scale).floor() as i32;
-            let right = ((body.x + body.w + ear + 1.0) * self.scale).ceil() as i32;
-            let canvas = (CANVAS_WIDTH * self.scale / 2.0).round() as i32;
+            let ends = |place: &Rect, room: f32| (place.x - room, place.x + place.w + room);
+            let (mut left, mut right) = ends(&body, ear + 1.0);
+            if let Some(bubble) = &bubble {
+                let (from, to) = ends(bubble, 1.0);
+                (left, right) = (left.min(from), right.max(to));
+            }
+            let left = (left * self.scale).floor() as i32;
+            let right = (right * self.scale).ceil() as i32;
+            let canvas = (self.middle * self.scale).round() as i32;
+            self.bubble = bubble.map(|bubble| Rect {
+                x: bubble.x - self.middle + there.x + there.w / 2.0,
+                y: bubble.y - gap + there.y,
+                ..bubble
+            });
             let center = ((there.x + there.w / 2.0) * self.scale).round() as i32;
             let top = ((there.y - gap) * self.scale).round() as i32;
             UpdateLayeredWindow(
@@ -325,7 +358,7 @@ impl Surface {
 
     unsafe fn content(&mut self, body: &Rect, scene: &Scene) -> Result<()> {
         unsafe {
-            let origin = (CANVAS_WIDTH - scene.page.size().0) / 2.0;
+            let origin = self.middle - scene.page.size().0 / 2.0;
             let shown = ((scene.open - 0.45) / 0.5).clamp(0.0, 1.0);
             let track = scene.snapshot.track.as_ref();
             let closed = (1.0 - scene.open * 2.5).clamp(0.0, 1.0);
@@ -382,6 +415,7 @@ impl Surface {
                     (Page::System, _) => self.system(scene, shown),
                     (Page::Settings, _) => self.settings(scene, shown)?,
                     (Page::Focus, _) => self.focus(scene, shown),
+                    (Page::Agents, _) => self.agents(scene, shown),
                     _ if !scene.assistant.ready() => self.key_setup(scene, shown),
                     (Page::Ask, _) => self.ask(scene, shown)?,
                     (Page::Translate, _) => self.translate(scene, shown)?,
@@ -534,6 +568,101 @@ impl Surface {
             for (place, minutes) in &layout::PRESETS {
                 let hot = scene.hot == Some(Hit::Start(*minutes));
                 self.button(&format!("{minutes} min"), place, hot, shown);
+            }
+        }
+    }
+
+    fn bubble_size(&self, news: &News) -> f32 {
+        let widths = [&news.project[..], news.state.news()].map(|text| self.line_width(text));
+        (widths[0] + widths[1] + 42.0).min(layout::BUBBLE.0)
+    }
+
+    fn line_width(&self, text: &str) -> f32 {
+        unsafe {
+            self.paragraph(text, &self.fonts.closed, f32::from(u16::MAX), 0.0, false)
+                .and_then(|text| measured(&text))
+                .map_or(0.0, |size| size.width.ceil())
+        }
+    }
+
+    unsafe fn bubble(&self, place: &Rect, news: &News, shown: f32) -> Result<()> {
+        unsafe {
+            self.pill(place, BLACK, shown);
+            let radius = place.h / 2.0;
+            self.brush.SetColor(&color(WHITE, 0.16 * shown));
+            let edge = D2D1_ROUNDED_RECT { rect: bounds(place), radiusX: radius, radiusY: radius };
+            self.target.DrawRoundedRectangle(&edge, &self.brush, 1.0, None);
+            let dot = Rect::new(place.x + 11.0, place.y + radius - 4.0, 8.0, 8.0);
+            self.pill(&dot, signal(news.state), shown);
+            let state = self.line_width(news.state.news()) + 1.0;
+            let end = Rect { x: place.x + place.w - state - 10.0, w: state, ..*place };
+            let from = dot.x + dot.w + 7.0;
+            let name = Rect { x: from, w: (end.x - from - 5.0).max(0.0), ..*place };
+            self.text(&news.project, &self.fonts.closed, &name, shown);
+            self.text(news.state.news(), &self.fonts.closed, &end, 0.65 * shown);
+            Ok(())
+        }
+    }
+
+    unsafe fn agents(&self, scene: &Scene, shown: f32) {
+        unsafe {
+            self.text("Agents", &self.fonts.title, &layout::LIST_TITLE, shown);
+            let links = &scene.agents.links;
+            for (index, agent) in Agent::ALL.into_iter().enumerate() {
+                let hot = scene.hot == Some(Hit::Connect(index));
+                let place = &layout::CONNECT[index];
+                let name = agent.name();
+                match links[index] {
+                    Link::Absent => {
+                        let text = format!("No {name} here");
+                        self.centered(&text, &self.fonts.body, place, 0.35 * shown);
+                    }
+                    Link::Off => self.button(&format!("Connect {name}"), place, hot, shown),
+                    Link::On if hot => self.button("Disconnect", place, hot, shown),
+                    Link::On => {
+                        self.pill(place, signal(Doing::Done), 0.28 * shown);
+                        self.centered(&format!("{name} is on"), &self.fonts.body, place, shown);
+                    }
+                    Link::Trouble => self.button("Settings not readable", place, hot, shown),
+                }
+            }
+            let rows = scene.agents.rows();
+            if rows.is_empty() {
+                let (title, note) = if links[1] == Link::On {
+                    (
+                        "Nothing is running",
+                        "Codex runs the hooks after you approve them with /hooks",
+                    )
+                } else if links[0] == Link::On {
+                    ("Nothing is running", "Agents show up here when they get a task")
+                } else {
+                    (
+                        "See what your agents do",
+                        "Connecting adds small hooks to the settings of the program",
+                    )
+                };
+                self.centered(title, &self.fonts.title, &layout::EMPTY_TITLE, shown);
+                self.centered(note, &self.fonts.body, &layout::EMPTY_NOTE, 0.65 * shown);
+            }
+            let now = Instant::now();
+            for (index, session) in rows.into_iter().enumerate() {
+                let row = layout::agent(index);
+                let part = |x: f32, w: f32| Rect { x: row.x + x, w, ..row };
+                let dot = Rect::new(row.x, row.y + row.h / 2.0 - 4.0, 8.0, 8.0);
+                self.pill(&dot, signal(session.state), shown);
+                self.text(&session.project, &self.fonts.closed, &part(16.0, 98.0), shown);
+                let detail = match (session.state, session.detail.as_str()) {
+                    (Doing::Working, "") => "Thinking",
+                    (Doing::Stopped, _) => "Interrupted",
+                    (state, "") => state.news(),
+                    (_, detail) => detail,
+                };
+                let bright = if session.state == Doing::Waiting { 1.0 } else { 0.7 };
+                self.text(detail, &self.fonts.body, &part(120.0, 188.0), bright * shown);
+                let time = age(now.duration_since(session.since));
+                let note = format!("{} · {time}", session.agent.short_name());
+                let end = DWRITE_TEXT_ALIGNMENT_TRAILING;
+                self.aligned(&note, &self.fonts.small, &part(312.0, 88.0), 0.6 * shown, end);
             }
         }
     }
@@ -1554,6 +1683,16 @@ unsafe fn measured(text: &IDWriteTextLayout) -> Result<DWRITE_TEXT_METRICS> {
     let mut size = DWRITE_TEXT_METRICS::default();
     unsafe { text.GetMetrics(&mut size)? };
     Ok(size)
+}
+
+fn signal(state: Doing) -> [f32; 3] {
+    match state {
+        Doing::Waiting => [1.0, 0.72, 0.2],
+        Doing::Working => [0.36, 0.62, 1.0],
+        Doing::Done => [0.3, 0.85, 0.45],
+        Doing::Failed => [1.0, 0.36, 0.33],
+        Doing::Stopped => [0.55; 3],
+    }
 }
 
 fn strip_opacity(away: f32) -> f32 {

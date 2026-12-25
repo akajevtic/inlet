@@ -37,5 +37,8 @@ Name: "{autodesktop}\Inlet"; Filename: "{app}\inlet.exe"; Tasks: desktopicon
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Inlet"; Flags: dontcreatekey uninsdeletevalue
 
+[UninstallRun]
+Filename: "{app}\inlet.exe"; Parameters: "--disconnect"; RunOnceId: "Disconnect"
+
 [Run]
 Filename: "{app}\inlet.exe"; Description: "{cm:LaunchProgram,Inlet}"; Flags: nowait postinstall skipifsilent
