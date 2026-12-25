@@ -15,7 +15,7 @@ Made for Windows 11, 64-bit. Remove it in Windows Settings, under Apps. Your set
 ## Pages
 
 - **Music:** cover, title, position and controls for the player Windows reports, and the volume of that program only
-- **Lyrics:** synced lyrics
+- **Lyrics:** synced lyrics. While this page is chosen, the closed notch keeps the current and the next line on the screen. Without lyrics, or 10 seconds after a pause, it is the usual closed notch
 - **Ask** and **Translate:** Google Gemini with your own key
 - **Focus:** a timer that stays visible in the closed notch
 - **Shelf:** drop files, drag them out again later
@@ -43,7 +43,7 @@ The setup is made by `installer\inlet.iss` with Inno Setup 6. Every push builds,
 ## What leaves the computer
 
 - Ask sends the question you submit to Google Gemini. Translate sends the text while you type, after each pause of 0.6 seconds. The key is stored encrypted for your Windows account.
-- Lyrics sends the title, artist and length of the song to LRCLIB, only while the Lyrics page is open.
+- Lyrics sends the title, artist and length of the song to LRCLIB, only while the Lyrics page is the chosen one.
 - Weather sends the city coordinates, or your rounded location if you choose "My location", to MET Norway. The city search goes to Open-Meteo.
 
 Everything else stays on the computer. The clipboard history is kept only in memory.

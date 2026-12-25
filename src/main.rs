@@ -99,7 +99,10 @@ pub fn is_hidden() -> bool {
 }
 
 pub fn toggle_hidden() {
-    with_app(|app| app.hidden = !app.hidden);
+    with_app(|app| {
+        app.hidden = !app.hidden;
+        app.follow_lyrics();
+    });
 }
 
 pub fn has_key() -> bool {
@@ -177,6 +180,8 @@ struct App {
     hover: Hover,
     open: Spring,
     wide: Spring,
+    strip: Spring,
+    played: Option<Instant>,
     waiting: Option<(String, Instant)>,
     tints: (render::Tint, render::Tint),
     fade: Spring,
@@ -255,6 +260,8 @@ impl App {
             hover: Hover::default(),
             open: Spring::default(),
             wide: Spring::default(),
+            strip: Spring::default(),
+            played: None,
             waiting: None,
             tints: (render::tint(None), render::tint(None)),
             fade: Spring::default(),
@@ -304,7 +311,7 @@ impl App {
 
     fn covers(&self, at: POINT) -> bool {
         let (x, y) = self.pointer(at);
-        let closed = if self.wide.target() > 0.5 { layout::PLAYING } else { layout::IDLE };
+        let closed = layout::closed(self.wide.target(), self.strip.target());
         layout::place(&self.area, self.share, closed, 0.0).contains(x, y)
             || (self.is_open() && layout::covers(&self.area, self.share, self.reach, x, y))
     }
@@ -551,12 +558,24 @@ impl App {
     }
 
     fn follow_lyrics(&mut self) {
-        if self.is_open()
+        if !self.hidden
             && self.page == Page::Lyrics
             && let Some(track) = &self.snapshot.track
         {
             self.lyrics.follow(track);
         }
+    }
+
+    fn hold_strip(&mut self) {
+        let track = self.snapshot.track.as_ref();
+        if track.is_some_and(|track| track.playing) {
+            self.played = Some(Instant::now());
+        }
+        let already = self.strip.target() > 0.5;
+        let stays = self.page == Page::Lyrics
+            && track.is_some()
+            && self.played.is_some_and(|played| self.lyrics.stay(already, played.elapsed()));
+        self.strip.set_target(if stays { 1.0 } else { 0.0 });
     }
 
     fn glide(&mut self) {
@@ -565,7 +584,7 @@ impl App {
         else {
             return;
         };
-        if self.page != Page::Lyrics || !self.is_open() {
+        if self.page != Page::Lyrics {
             return;
         }
         if let Some(line) = self.lyrics.line_at(position)
@@ -794,6 +813,7 @@ impl App {
             self.hot = hot;
         }
 
+        self.hold_strip();
         self.glide();
         if self.is_open()
             && matches!(self.page, Page::System | Page::Widgets)
@@ -807,6 +827,7 @@ impl App {
         let mut springs = [
             &mut self.open,
             &mut self.wide,
+            &mut self.strip,
             &mut self.width,
             &mut self.height,
             &mut self.line,
@@ -835,6 +856,7 @@ impl App {
         let scene = Scene {
             open: self.open.value(),
             wide: self.wide.value(),
+            strip: self.strip.value(),
             tint: self.tint(),
             snapshot: &self.snapshot,
             hot: self.hot,

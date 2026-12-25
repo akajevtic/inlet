@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -31,6 +32,10 @@ const CANVAS_HEIGHT: f32 = layout::WIDEST.1 + layout::GAP + layout::OVERSHOOT;
 const DETACH: f32 = 0.25;
 const EMPTY_LINE: f32 = 19.0;
 const LINE_GAP: f32 = 5.0;
+const NEXT_LINE: f32 = 0.65;
+const LYRIC_SIZE: f32 = 14.0;
+const TIGHTEST: f32 = 0.76;
+const FITTED_LINES: usize = 4;
 const FADE: f32 = 26.0;
 const SELECTION: [f32; 3] = [0.2, 0.45, 0.95];
 const BOX: f32 = 0.085;
@@ -68,6 +73,7 @@ pub struct Scene<'a> {
     pub tint: Tint,
     pub open: f32,
     pub wide: f32,
+    pub strip: f32,
     pub snapshot: &'a Snapshot,
     pub hot: Option<Hit>,
     pub seeking: Option<f32>,
@@ -119,6 +125,7 @@ pub struct Surface {
     brush: ID2D1SolidColorBrush,
     fonts: Fonts,
     art: Option<(Arc<Art>, ID2D1BitmapBrush)>,
+    fitted: RefCell<Vec<(String, f32, Option<IDWriteTextLayout>)>>,
 }
 
 impl Drop for Surface {
@@ -165,7 +172,17 @@ impl Surface {
             target.BindDC(dc, &RECT { left: 0, top: 0, right: width, bottom: height })?;
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = target.CreateSolidColorBrush(&color(WHITE, 1.0), None)?;
-            Ok(Self { scale, dc, memory, factory, target, brush, fonts: Fonts::new()?, art: None })
+            Ok(Self {
+                scale,
+                dc,
+                memory,
+                factory,
+                target,
+                brush,
+                fonts: Fonts::new()?,
+                art: None,
+                fitted: RefCell::default(),
+            })
         }
     }
 
@@ -176,10 +193,10 @@ impl Surface {
         share: (f32, f32),
         scene: &Scene,
     ) -> Result<()> {
-        let closed = mix(layout::IDLE.0, layout::PLAYING.0, scene.wide);
-        let width = mix(closed, scene.size.0, scene.open);
-        let height = mix(layout::IDLE.1, scene.size.1, scene.open);
-        let resting = layout::place(area, share, (closed, layout::IDLE.1), 0.0);
+        let closed = layout::closed(scene.wide, scene.strip);
+        let width = mix(closed.0, scene.size.0, scene.open);
+        let height = mix(closed.1, scene.size.1, scene.open);
+        let resting = layout::place(area, share, closed, 0.0);
         let sides = (resting.x - area.x).min(area.x + area.w - resting.x - resting.w);
         let attached = share.1 == 0.0 && sides >= layout::CLOSED_EAR;
         let ear = if attached {
@@ -327,7 +344,11 @@ impl Surface {
                 let clock = format!("{:02}:{:02}", now.wHour, now.wMinute);
                 let middle = Rect { y: body.y + 1.0, h: layout::IDLE.1, ..*body };
                 let label = scene.timer_label.unwrap_or(&clock);
-                self.centered(label, &self.fonts.closed, &middle, closed);
+                let strip = scene.strip.clamp(0.0, 1.0);
+                self.centered(label, &self.fonts.closed, &middle, closed * (1.0 - strip));
+                if let Some(track) = track.filter(|_| strip > 0.0) {
+                    self.strip(track, body, scene, closed * strip);
+                }
             }
             if shown > 0.0 {
                 self.target.SetTransform(&Matrix3x2::translation(origin, layout::GAP));
@@ -384,6 +405,66 @@ impl Surface {
             };
             self.centered(note, &self.fonts.body, &area, 0.65 * shown);
             Ok(())
+        }
+    }
+
+    unsafe fn strip(&self, track: &Track, body: &Rect, scene: &Scene, shown: f32) {
+        let (lines, current) = match &scene.lyrics.state {
+            State::Ready(lines) => (Some(lines), scene.line),
+            _ => (None, -1.0),
+        };
+        let text = |index: isize| match (usize::try_from(index), lines) {
+            (Ok(index), Some(lines)) => lines.get(index).map(|line| line.text.as_str()),
+            (Ok(0), None) => Some(track.artist.as_str()),
+            (Err(_), _) if index == -1 => Some(track.title.as_str()),
+            _ => None,
+        };
+        let top = body.y + layout::STRIP.1 / 2.0 - layout::STRIP_ROW;
+        let width = body.w - 2.0 * layout::STRIP_SIDE;
+        let row = |away: f32| {
+            let y = top + away * layout::STRIP_ROW;
+            Rect::new(body.x + layout::STRIP_SIDE, y, width, layout::STRIP_ROW)
+        };
+        let first = current.floor() as isize;
+        for index in first..=first + 2 {
+            let away = index as f32 - current;
+            let opacity = strip_opacity(away) * shown;
+            let covered = scene.timer_label.is_some() && away > 0.5;
+            if let Some(text) = text(index).filter(|_| opacity > 0.0 && !covered) {
+                unsafe { self.fitted(text, &row(away), opacity) };
+            }
+        }
+        if let Some(label) = scene.timer_label {
+            unsafe { self.centered(label, &self.fonts.closed, &row(1.0), 0.8 * shown) };
+        }
+    }
+
+    unsafe fn fitted(&self, text: &str, place: &Rect, opacity: f32) {
+        let mut lines = self.fitted.borrow_mut();
+        let known = lines.iter().position(|(known, width, _)| known == text && *width == place.w);
+        let index = known.unwrap_or_else(|| {
+            let line = unsafe { self.fit(text, place) };
+            lines.truncate(FITTED_LINES - 1);
+            lines.insert(0, (text.to_string(), place.w, line.ok()));
+            0
+        });
+        if let Some(line) = &lines[index].2 {
+            unsafe {
+                self.brush.SetColor(&color(WHITE, opacity));
+                self.put(line, place.x, place.y);
+            }
+        }
+    }
+
+    unsafe fn fit(&self, text: &str, place: &Rect) -> Result<IDWriteTextLayout> {
+        unsafe {
+            let line =
+                self.paragraph(text, &self.fonts.lyric, f32::from(u16::MAX), place.h, false)?;
+            let size = LYRIC_SIZE * (place.w / measured(&line)?.width).clamp(TIGHTEST, 1.0);
+            line.SetFontSize(size, DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX })?;
+            line.SetMaxWidth(place.w)?;
+            line.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            Ok(line)
         }
     }
 
@@ -1089,7 +1170,9 @@ impl Surface {
         opacity: f32,
     ) -> Result<()> {
         unsafe {
-            let small = Rect::new(body.x + 8.0, 5.0, 20.0, 20.0);
+            let side = mix(20.0, 30.0, scene.strip);
+            let top = (layout::closed(scene.wide, scene.strip).1 - side) / 2.0;
+            let small = Rect::new(body.x + 8.0, top, side, side);
             let art = scene.page.player().unwrap_or(&layout::PLAYER).art;
             let large = Rect { x: art.x + origin, y: art.y + layout::GAP, ..art };
             let place = small.mix(&large, scene.open);
@@ -1185,7 +1268,8 @@ impl Surface {
     }
 
     unsafe fn bars(&self, track: &Track, body: &Rect, origin: f32, scene: &Scene, opacity: f32) {
-        let small = Rect::new(body.x + body.w - 28.0, 8.0, 18.0, 14.0);
+        let top = layout::closed(scene.wide, scene.strip).1 / 2.0 - 7.0;
+        let small = Rect::new(body.x + body.w - 28.0, top, 18.0, 14.0);
         let large =
             Rect { x: layout::BARS.x + origin, y: layout::BARS.y + layout::GAP, ..layout::BARS };
         let place = small.mix(&large, scene.open);
@@ -1427,7 +1511,7 @@ impl Fonts {
                 icon: make(&icons, DWRITE_FONT_WEIGHT_NORMAL, 14.0, middle)?,
                 large_icon: make(&icons, DWRITE_FONT_WEIGHT_NORMAL, 24.0, middle)?,
                 small_icon: make(&icons, DWRITE_FONT_WEIGHT_NORMAL, 9.0, middle)?,
-                lyric: make(&text, DWRITE_FONT_WEIGHT_BOLD, 14.0, left)?,
+                lyric: make(&text, DWRITE_FONT_WEIGHT_BOLD, LYRIC_SIZE, left)?,
                 clock: make(&text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 38.0, middle)?,
                 large: make(&text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 38.0, left)?,
                 date: make(&text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 60.0, middle)?,
@@ -1470,6 +1554,16 @@ unsafe fn measured(text: &IDWriteTextLayout) -> Result<DWRITE_TEXT_METRICS> {
     let mut size = DWRITE_TEXT_METRICS::default();
     unsafe { text.GetMetrics(&mut size)? };
     Ok(size)
+}
+
+fn strip_opacity(away: f32) -> f32 {
+    if away < 0.0 {
+        (1.0 + away).max(0.0)
+    } else if away < 1.0 {
+        mix(1.0, NEXT_LINE, away)
+    } else {
+        NEXT_LINE * (2.0 - away).max(0.0)
+    }
 }
 
 fn in_list(place: &Rect) -> bool {

@@ -261,6 +261,9 @@ pub const WIDEST: (f32, f32) = (456.0, 200.0);
 pub const GAP: f32 = 8.0;
 pub const IDLE: (f32, f32) = (156.0, 30.0);
 pub const PLAYING: (f32, f32) = (200.0, 30.0);
+pub const STRIP: (f32, f32) = (454.0, 48.0);
+pub const STRIP_SIDE: f32 = 42.0;
+pub const STRIP_ROW: f32 = 19.0;
 pub const OPEN_RADIUS: f32 = 32.0;
 pub const CLOSED_RADIUS: f32 = 13.0;
 pub const CLOSED_EAR: f32 = 6.0;
@@ -271,6 +274,11 @@ pub const GRIP: f32 = 36.0;
 
 pub fn handle(page: Page) -> Rect {
     Rect::new(page.size().0 / 2.0 - 18.0, 5.0, 36.0, 4.0)
+}
+
+pub fn closed(wide: f32, strip: f32) -> (f32, f32) {
+    let width = mix(IDLE.0, PLAYING.0, wide);
+    (mix(width, STRIP.0, strip), mix(IDLE.1, STRIP.1, strip))
 }
 
 pub fn place(area: &Rect, share: (f32, f32), size: (f32, f32), gap: f32) -> Rect {
@@ -558,7 +566,7 @@ mod tests {
     #[test]
     fn a_moved_notch_never_leaves_the_screen() {
         for part in [HOME, (0.0, 0.0), (1.0, 1.0), (0.01, 0.99), (0.3, 0.7)] {
-            for (size, gap) in [(IDLE, 0.0), (PLAYING, 0.0), (WIDEST, GAP)] {
+            for (size, gap) in [(IDLE, 0.0), (PLAYING, 0.0), (STRIP, 0.0), (WIDEST, GAP)] {
                 let body = place(&SCREEN, part, size, gap);
                 assert!(body.x >= SCREEN.x && body.x + body.w <= SCREEN.x + SCREEN.w);
                 assert!(body.y >= SCREEN.y && body.y + body.h <= SCREEN.y + SCREEN.h);
@@ -572,6 +580,17 @@ mod tests {
         assert!(!covers(&SCREEN, HOME, WIDEST, -960.0, 39.0));
         assert!(covers(&SCREEN, (1.0, 1.0), WIDEST, -1.0, 1079.0));
         assert!(!covers(&SCREEN, (0.5, 0.5), WIDEST, -960.0, 40.0));
+    }
+
+    #[test]
+    fn the_strip_lies_inside_the_open_lyrics_page() {
+        let strip = place(&SCREEN, HOME, closed(1.0, 1.0), 0.0);
+        let page = Page::Lyrics.size();
+        assert_eq!((strip.w, strip.h), STRIP);
+        assert!(covers(&SCREEN, HOME, page, strip.x, strip.y));
+        assert!(covers(&SCREEN, HOME, page, strip.x + strip.w, strip.y + strip.h));
+        assert_eq!(closed(1.0, 0.0), PLAYING);
+        assert_eq!(closed(0.0, 0.0), IDLE);
     }
 
     #[test]

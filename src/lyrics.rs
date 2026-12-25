@@ -1,5 +1,6 @@
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
+use std::time::Duration;
 
 use windows::Data::Json::{JsonArray, JsonObject};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -14,6 +15,7 @@ const HOST: &str = "lrclib.net";
 const LARGEST_REPLY: usize = 4 << 20;
 const MOST_ARTISTS: usize = 3;
 const DURATION_SLACK: f64 = 3.0;
+const LONGEST_REST: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
@@ -87,6 +89,15 @@ impl Lyrics {
         if self.state == State::Failed {
             self.song = None;
         }
+    }
+
+    pub fn stay(&self, already: bool, rest: Duration) -> bool {
+        let known = match self.state {
+            State::Ready(_) => true,
+            State::Loading => already,
+            State::Missing | State::Failed => false,
+        };
+        known && rest < LONGEST_REST
     }
 
     pub fn line_at(&self, position: f64) -> Option<f32> {
@@ -239,6 +250,19 @@ mod tests {
         assert_eq!(lyrics.line_at(9.9), Some(-1.0));
         assert_eq!(lyrics.line_at(10.0), Some(0.0));
         assert_eq!(lyrics.line_at(500.0), Some(1.0));
+    }
+
+    #[test]
+    fn the_strip_stays_only_while_there_is_something_to_sing() {
+        let mut lyrics = Lyrics::new(HWND::default());
+        let (now, late) = (Duration::ZERO, LONGEST_REST);
+        assert!(!lyrics.stay(true, now));
+        lyrics.state = State::Loading;
+        assert!(lyrics.stay(true, now) && !lyrics.stay(false, now));
+        lyrics.state = State::Ready(parse("[00:10.00] a"));
+        assert!(lyrics.stay(false, now) && !lyrics.stay(true, late));
+        lyrics.state = State::Failed;
+        assert!(!lyrics.stay(true, now));
     }
 
     #[test]
