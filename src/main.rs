@@ -41,6 +41,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{OleInitialize, RevokeDragDrop};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
@@ -172,6 +173,7 @@ struct App {
     line: Spring,
     timer: Timer,
     timer_label: Option<String>,
+    minute: u16,
     hover: Hover,
     open: Spring,
     wide: Spring,
@@ -246,6 +248,7 @@ impl App {
             line: Spring::default(),
             timer: Timer::default(),
             timer_label: None,
+            minute: 0,
             hover: Hover::default(),
             open: Spring::default(),
             wide: Spring::default(),
@@ -585,6 +588,11 @@ impl App {
         let label = notice.or_else(|| self.timer.label(now));
         if label != self.timer_label {
             self.timer_label = label;
+            self.dirty = true;
+        }
+        let minute = unsafe { GetLocalTime() }.wMinute;
+        if minute != self.minute {
+            self.minute = minute;
             self.dirty = true;
         }
     }

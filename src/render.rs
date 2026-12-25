@@ -314,8 +314,11 @@ impl Surface {
                 self.album(track, body, origin, scene, stays(player.is_some()))?;
                 self.bars(track, body, origin, scene, stays(scene.page == Page::Music));
             }
-            if let Some(label) = scene.timer_label.filter(|_| closed > 0.0) {
+            if closed > 0.0 {
+                let now = GetLocalTime();
+                let clock = format!("{:02}:{:02}", now.wHour, now.wMinute);
                 let middle = Rect { h: layout::IDLE.1, ..*body };
+                let label = scene.timer_label.unwrap_or(&clock);
                 self.centered(label, &self.fonts.time, &middle, closed);
             }
             if shown > 0.0 {

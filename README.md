@@ -1,6 +1,6 @@
 # Inlet
 
-A small notch for the top of the Windows 11 screen, in the spirit of the Dynamic Island. Move the pointer over it and it opens. It never takes the focus from the window you are working in, except while you type in it.
+A small notch for the top of the Windows 11 screen, in the spirit of the Dynamic Island. Closed, it shows the time and the cover of the song that plays. Move the pointer over it and it opens. It never takes the focus from the window you are working in, except while you type in it.
 
 Written in Rust with Direct2D. No browser engine, no account. It uses about 6 to 11 MB of memory and opens in about 75 ms on the PC it was measured on, see [docs/measurements.md](docs/measurements.md).
 
