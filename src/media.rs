@@ -12,17 +12,14 @@ use windows::Media::Control::{
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Imaging::{WICDecodeMetadataCacheOnDemand, WICRect};
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, IStream,
-};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, IStream};
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::WinRT::CreateStreamOverRandomAccessStream;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::Result;
 
 use crate::picture;
+use crate::volume::Player;
 
 pub const WM_MEDIA: u32 = WM_APP + 1;
 const FAVORITE_PLAYER: &str = "deezer";
@@ -68,7 +65,7 @@ impl Track {
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub track: Option<Track>,
-    pub volume: f32,
+    pub volume: Option<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -97,14 +94,18 @@ impl Media {
     pub fn start(hwnd: HWND, art_size: u32) -> Self {
         let (events, inbox) = channel();
         let shared = Arc::new(Mutex::new(Snapshot::default()));
-        let worker = Worker {
-            window: hwnd.0 as isize,
-            art_size,
-            events: events.clone(),
-            shared: shared.clone(),
-            session: None,
-        };
-        thread::spawn(move || worker.run(inbox));
+        let (window, own_events, own_shared) = (hwnd.0 as isize, events.clone(), shared.clone());
+        thread::spawn(move || {
+            let worker = Worker {
+                window,
+                art_size,
+                events: own_events,
+                shared: own_shared,
+                session: None,
+                player: Player::default(),
+            };
+            worker.run(inbox)
+        });
         Self { events, shared }
     }
 
@@ -130,6 +131,7 @@ struct Worker {
     events: Sender<Event>,
     shared: Arc<Mutex<Snapshot>>,
     session: Option<Attached>,
+    player: Player,
 }
 
 impl Worker {
@@ -151,7 +153,6 @@ impl Worker {
             }));
             self.attach(manager);
         }
-        self.read_volume();
         self.publish();
 
         while let Ok(first) = inbox.recv() {
@@ -171,6 +172,7 @@ impl Worker {
             } else {
                 if track {
                     self.read_track();
+                    self.read_volume();
                 }
                 if state || track {
                     self.read_state();
@@ -196,6 +198,7 @@ impl Worker {
         self.shared.lock().unwrap().track = None;
         self.read_track();
         self.read_state();
+        self.read_volume();
     }
 
     fn subscribe(&self, session: Session) -> Result<Attached> {
@@ -294,30 +297,22 @@ impl Worker {
         }
     }
 
-    fn read_volume(&self) {
-        if let Ok(volume) = endpoint().and_then(|endpoint| unsafe {
-            if endpoint.GetMute()?.as_bool() {
-                return Ok(0.0);
-            }
-            endpoint.GetMasterVolumeLevelScalar()
-        }) {
-            self.shared.lock().unwrap().volume = volume;
-        }
+    fn read_volume(&mut self) {
+        let app = self.session.as_ref().and_then(|old| old.session.SourceAppUserModelId().ok());
+        self.player = app.map(|app| Player::find(&app.to_string_lossy())).unwrap_or_default();
+        self.shared.lock().unwrap().volume = self.player.level();
     }
 
-    fn execute(&self, command: Command) -> Result<()> {
+    fn execute(&mut self, command: Command) -> Result<()> {
         match command {
             Command::ReadVolume => {
                 self.read_volume();
                 return Ok(());
             }
             Command::Volume(level) => {
-                self.shared.lock().unwrap().volume = level;
-                let endpoint = endpoint()?;
-                unsafe {
-                    endpoint.SetMute(false, std::ptr::null())?;
-                    return endpoint.SetMasterVolumeLevelScalar(level, std::ptr::null());
-                }
+                self.shared.lock().unwrap().volume = Some(level);
+                self.player.set(level);
+                return Ok(());
             }
             _ => {}
         }
@@ -357,13 +352,6 @@ fn choose(manager: &Manager) -> Result<Session> {
 
 fn favorite(names: &[String]) -> Option<usize> {
     names.iter().position(|name| name.to_lowercase().contains(FAVORITE_PLAYER))
-}
-
-fn endpoint() -> Result<IAudioEndpointVolume> {
-    unsafe {
-        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        devices.GetDefaultAudioEndpoint(eRender, eConsole)?.Activate(CLSCTX_ALL, None)
-    }
 }
 
 unsafe fn decode(stream: &IStream, size: u32) -> Result<Art> {
@@ -450,6 +438,28 @@ mod tests {
     fn live_streams_have_no_progress() {
         let start = Instant::now();
         assert_eq!(track(true, 10.0, 0.0, start).progress(start), None);
+    }
+
+    #[test]
+    #[ignore = "briefly lowers the volume of the program that plays now"]
+    fn real_player_changes_only_its_own_volume() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let manager = Manager::RequestAsync().unwrap().join().unwrap();
+        let app = choose(&manager).unwrap().SourceAppUserModelId().unwrap().to_string_lossy();
+        let before = crate::volume::levels();
+        let player = Player::find(&app);
+        let level = player.level().unwrap();
+        player.set(level * 0.9);
+        let during = crate::volume::levels();
+        player.set(level);
+        println!("{app}: {level}\nbefore {before:?}\nduring {during:?}");
+        assert!((player.level().unwrap() - level).abs() < 0.001);
+        assert!(before.len() == during.len() && before != during);
+        for (old, new) in before.iter().zip(&during) {
+            assert!(old == new || app.to_lowercase().contains(&old.0));
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ use crate::media::Track;
 pub const WM_LYRICS: u32 = WM_APP + 4;
 const HOST: &str = "lrclib.net";
 const LARGEST_REPLY: usize = 4 << 20;
+const MOST_ARTISTS: usize = 3;
 const DURATION_SLACK: f64 = 3.0;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -117,19 +118,34 @@ fn fetch(server: &Server, song: &Song) -> State {
         Some((404, _)) => {}
         _ => return State::Failed,
     }
-    let search = format!(
-        "/api/search?track_name={}&artist_name={}",
-        http::encode(plain_title(&song.title)),
-        http::encode(&song.artist)
-    );
-    match get(server, &search) {
-        Some((200, reply)) => match parse(&closest(&reply, song.seconds as f64)) {
-            lines if lines.is_empty() => State::Missing,
-            lines => State::Ready(lines),
-        },
-        Some((404, _)) => State::Missing,
-        _ => State::Failed,
+    for artist in artists(&song.artist) {
+        let search = format!(
+            "/api/search?track_name={}&artist_name={}",
+            http::encode(plain_title(&song.title)),
+            http::encode(artist)
+        );
+        match get(server, &search) {
+            Some((200, reply)) => {
+                let lines = parse(&closest(&reply, song.seconds as f64));
+                if !lines.is_empty() {
+                    return State::Ready(lines);
+                }
+            }
+            Some((404, _)) => {}
+            _ => return State::Failed,
+        }
     }
+    State::Missing
+}
+
+fn artists(all: &str) -> Vec<&str> {
+    let mut names = vec![all];
+    for name in all.split([',', '&', ';']).map(str::trim) {
+        if !name.is_empty() && !names.contains(&name) && names.len() <= MOST_ARTISTS {
+            names.push(name);
+        }
+    }
+    names
 }
 
 fn get(server: &Server, path: &str) -> Option<(u32, String)> {
@@ -261,6 +277,13 @@ mod tests {
     }
 
     #[test]
+    fn every_artist_is_tried_after_all_of_them_together() {
+        assert_eq!(artists("Spiro, Tej"), ["Spiro, Tej", "Spiro", "Tej"]);
+        assert_eq!(artists("Queen"), ["Queen"]);
+        assert_eq!(artists("a & b, c; d"), ["a & b, c; d", "a", "b", "c"]);
+    }
+
+    #[test]
     fn title_loses_its_additions() {
         assert_eq!(plain_title("Song (feat. X) [Live]"), "Song");
         assert_eq!(plain_title("(Intro) Song"), "(Intro) Song");
@@ -287,6 +310,7 @@ mod tests {
         let count = |state| if let State::Ready(lines) = state { lines.len() } else { 0 };
         assert!(count(find("Bohemian Rhapsody", "Queen", 354)) > 20);
         assert!(count(find("Bohemian Rhapsody (zzqqxx)", "Queen", 354)) > 20);
+        assert!(count(find("Under Pressure", "Queen, Zzqqxx", 248)) > 20);
         assert_eq!(find("zzqqxx", "zzqqxx", 100), State::Missing);
     }
 }

@@ -6,7 +6,7 @@ Written in Rust with Direct2D. No browser engine, no installer, no account. It u
 
 ## Pages
 
-- **Music:** cover, title, position, volume and controls for the player Windows reports
+- **Music:** cover, title, position and controls for the player Windows reports, and the volume of that program only
 - **Lyrics:** synced lyrics
 - **Ask** and **Translate:** Google Gemini with your own key
 - **Focus:** a timer that stays visible in the closed notch
@@ -32,7 +32,7 @@ The `x86_64-pc-windows-gnu` toolchain also needs `llvm-dlltool.exe` on the path.
 
 ## What leaves the computer
 
-- Ask and Translate send the text you submit to Google Gemini. The key is stored encrypted for your Windows account.
+- Ask sends the question you submit to Google Gemini. Translate sends the text while you type, after each pause of 0.6 seconds. The key is stored encrypted for your Windows account.
 - Lyrics sends the title, artist and length of the song to LRCLIB, only while the Lyrics page is open.
 - Weather sends the city coordinates, or your rounded location if you choose "My location", to MET Norway. The city search goes to Open-Meteo.
 
@@ -40,6 +40,7 @@ Everything else stays on the computer. The clipboard history is kept only in mem
 
 ## Known limits
 
+- Lyrics come from LRCLIB, a free public collection. A song can have lyrics in its player and still be missing there.
 - Runs on the main monitor only.
 - Previous and next for videos in a browser tab depend on what the browser reports to Windows.
 - Text recognition reads the languages installed in Windows.

@@ -924,7 +924,7 @@ impl Surface {
                 }
             }
             self.centered(
-                "Enter to translate · Shift+Enter for a new line",
+                "Translates while you type · Shift+Enter for a new line",
                 &self.fonts.body,
                 &layout::TRANSLATE_HINT,
                 0.6 * shown,
@@ -1293,7 +1293,8 @@ impl Surface {
 
     unsafe fn volume(&self, scene: &Scene, shown: f32) {
         unsafe {
-            let volume = scene.snapshot.volume;
+            let shown = if scene.snapshot.volume.is_some() { shown } else { 0.35 * shown };
+            let volume = scene.snapshot.volume.unwrap_or(0.0);
             let glyph = if volume <= 0.0 { '\u{E74F}' } else { '\u{E767}' };
             self.icon(glyph, &self.fonts.icon, &layout::VOLUME_ICON, WHITE, 0.7 * shown);
             let hot = matches!(scene.hot, Some(Hit::Volume(_)));
@@ -1448,6 +1449,7 @@ fn reply<'a>(turn: &'a Turn, text: &'a str, waiting: &'a str) -> (&'a str, f32) 
     match &turn.status {
         Status::Failed(problem) => (problem, 0.6),
         _ if text.is_empty() => (waiting, 0.5),
+        Status::Waiting => (text, 0.5),
         _ => (text, 1.0),
     }
 }

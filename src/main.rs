@@ -24,6 +24,7 @@ mod system;
 mod timer;
 mod tray;
 mod vault;
+mod volume;
 mod weather;
 
 use std::cell::RefCell;
@@ -75,6 +76,7 @@ const BARS_MS: u32 = 33;
 const PLAYER_MS: u32 = 250;
 const COVER_CHECK_MS: u64 = 500;
 const MINUTE: u64 = 60;
+const TYPING_PAUSE_MS: u128 = 600;
 const BLINK_MS: u128 = 530;
 const PAGE_TURN_MS: u128 = 220;
 const WHEEL_STEP: f32 = 36.0;
@@ -137,6 +139,7 @@ struct App {
     clocks: Clocks,
     monitor: Monitor,
     rearranged: bool,
+    retranslate: bool,
     choosing: bool,
     scans: Sender<Result<String>>,
     scanned: Receiver<Result<String>>,
@@ -210,6 +213,7 @@ impl App {
             clocks: Clocks::default(),
             monitor: Monitor::default(),
             rearranged: false,
+            retranslate: false,
             choosing: false,
             scans,
             scanned,
@@ -404,7 +408,8 @@ impl App {
             Hit::Previous => track.is_some_and(|track| track.can_previous),
             Hit::Next => track.is_some_and(|track| track.can_next),
             Hit::Seek(_) => track.is_some_and(|track| track.can_seek),
-            Hit::Toggle | Hit::Volume(_) => track.is_some(),
+            Hit::Toggle => track.is_some(),
+            Hit::Volume(_) => track.is_some() && self.snapshot.volume.is_some(),
             Hit::Item(index) => index < self.item_count(),
             Hit::Clear => self.item_count() > 0,
             Hit::Found(row) => {
@@ -616,7 +621,10 @@ impl App {
     fn submit(&mut self) {
         match self.page {
             Page::Ask => self.assistant.ask(),
-            Page::Translate => self.assistant.translate(),
+            Page::Translate => {
+                self.retranslate = false;
+                self.assistant.translate();
+            }
             Page::Settings => self.weather.search(),
             _ => {}
         }
@@ -630,6 +638,7 @@ impl App {
         if let Some(editor) = self.editor() {
             editor.insert(letter.encode_utf8(&mut [0; 4]));
         }
+        self.retranslate = self.page == Page::Translate;
         self.last_key = Instant::now();
         self.dirty = true;
     }
@@ -653,6 +662,7 @@ impl App {
             VK_RETURN if !shift || self.page != Page::Translate => return self.submit(),
             _ => {}
         }
+        self.retranslate = self.page == Page::Translate;
         let Some(editor) = self.editor() else { return };
         let word = |one, many| if control { many } else { one };
         match key {
@@ -727,6 +737,11 @@ impl App {
             self.covered = full_screen_in_front(self.hwnd);
         }
         self.count_down();
+        if self.retranslate && self.last_key.elapsed().as_millis() >= TYPING_PAUSE_MS {
+            self.retranslate = false;
+            self.assistant.translate_changes();
+            self.dirty = true;
+        }
         self.show(!self.hidden && !self.covered);
         if !self.visible {
             return false;
@@ -1063,7 +1078,7 @@ impl App {
             }
             Some(Hit::Volume(level)) => {
                 *level = layout::along(&layout::VOLUME, x);
-                self.snapshot.volume = *level;
+                self.snapshot.volume = Some(*level);
                 self.media.send(Command::Volume(*level));
             }
             _ => return,

@@ -166,11 +166,21 @@ impl Assistant {
             LANGUAGES[self.target]
         );
         let body = gemini::body(&gemini::FAST, &rules, &[("user", &question)]);
-        self.translation = Some(Turn { question, answer: String::new(), status: Status::Waiting });
+        let answer = self.translation.take().map_or(String::new(), |turn| turn.answer);
+        self.translation = Some(Turn { question, answer, status: Status::Waiting });
         self.translation_scroll = 0.0;
         self.translate_job = self.start(move |on_text| {
             gemini::stream(&gemini::server(), &gemini::FAST, &key, &body, on_text)
         });
+    }
+
+    pub fn translate_changes(&mut self) {
+        if self.source.is_blank() {
+            self.translation = None;
+            self.translate_job = 0;
+        } else if self.translation.as_ref().is_none_or(|turn| turn.question != self.source.text()) {
+            self.translate();
+        }
     }
 
     pub fn change_target(&mut self, step: usize) {
@@ -236,6 +246,9 @@ impl Turn {
     fn apply(&mut self, update: Update) {
         match update {
             Update::Text(text) => {
+                if self.status == Status::Waiting {
+                    self.answer.clear();
+                }
                 self.answer += &text;
                 self.status = Status::Streaming;
             }
@@ -276,6 +289,27 @@ mod tests {
     fn translation_waits_for_the_language_line() {
         assert_eq!(split_translation("Ger"), (None, ""));
         assert_eq!(split_translation("German\nGood\nday"), (Some("German"), "Good\nday"));
+    }
+
+    #[test]
+    fn the_old_translation_stays_until_the_new_one_arrives() {
+        let mut assistant = Assistant::new(HWND::default());
+        assistant.key = Key::Missing;
+        assistant.source.set("Dan");
+        assistant.translation = Some(Turn {
+            question: "Dan".into(),
+            answer: "Serbian\nDay".into(),
+            status: Status::Waiting,
+        });
+        assistant.translate_changes();
+        let turn = assistant.translation.as_mut().unwrap();
+        assert_eq!(turn.answer, "Serbian\nDay");
+        turn.apply(Update::Text("Danish\n".into()));
+        turn.apply(Update::Text("The".into()));
+        assert_eq!(turn.answer, "Danish\nThe");
+        assistant.source.clear();
+        assistant.translate_changes();
+        assert!(assistant.translation.is_none());
     }
 
     #[test]
