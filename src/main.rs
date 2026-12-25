@@ -40,7 +40,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Ole::OleInitialize;
+use windows::Win32::System::Ole::{OleInitialize, RevokeDragDrop};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
@@ -1343,6 +1343,10 @@ fn main() -> Result<()> {
         loop {
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
                 if message.message == WM_QUIT {
+                    let app = APP.take();
+                    let _ = RevokeDragDrop(hwnd);
+                    let _ = DestroyWindow(hwnd);
+                    drop(app);
                     return Ok(());
                 }
                 let _ = TranslateMessage(&message);
