@@ -27,6 +27,8 @@ const PALENESS: f32 = 0.25;
 const BRIGHTEST_SHADE: f32 = 0.24;
 const STRONGEST_CHANNEL: f32 = 0.6;
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
+const LONGEST_GAP: Duration = Duration::from_millis(4000);
+const LATE_ART: Duration = Duration::from_millis(500);
 
 pub struct Art {
     pub size: u32,
@@ -37,6 +39,7 @@ pub struct Art {
 
 #[derive(Clone, Default)]
 pub struct Track {
+    pub app: String,
     pub title: String,
     pub artist: String,
     pub art: Option<Arc<Art>>,
@@ -59,6 +62,15 @@ impl Track {
             _ => 0.0,
         };
         Some(((self.position + passed).clamp(0.0, self.duration), self.duration))
+    }
+}
+
+pub fn wait_for(old: Option<&Track>, new: Option<&Track>) -> Duration {
+    match (old, new) {
+        (Some(_), None) => LONGEST_GAP,
+        (Some(old), Some(new)) if new.app != old.app && !new.playing => LONGEST_GAP,
+        (Some(old), Some(new)) if new.title != old.title && new.art.is_none() => LATE_ART,
+        _ => Duration::ZERO,
     }
 }
 
@@ -262,6 +274,7 @@ impl Worker {
                 })
                 .ok();
             Ok(Track {
+                app: id(&attached.session),
                 title: properties.Title()?.to_string_lossy(),
                 artist: properties
                     .Artist()
@@ -500,6 +513,29 @@ mod tests {
         for (old, new) in before.iter().zip(&during) {
             assert!(old == new || app.to_lowercase().contains(&old.0));
         }
+    }
+
+    #[test]
+    fn the_old_song_stays_until_the_new_one_is_ready() {
+        let song = |app: &str, title: &str, art: bool, playing| Track {
+            app: app.into(),
+            title: title.into(),
+            art: art.then(|| {
+                let shades = [[0.0; 3]; 2];
+                Arc::new(Art { size: 0, pixels: Vec::new(), accent: [0.0; 3], shades })
+            }),
+            playing,
+            ..Default::default()
+        };
+        let old = song("Deezer", "One", true, true);
+        let wait = |new: Option<Track>| wait_for(Some(&old), new.as_ref());
+        assert_eq!(wait(None), LONGEST_GAP);
+        assert_eq!(wait(Some(song("Deezer", "Two", false, true))), LATE_ART);
+        assert_eq!(wait(Some(song("Deezer", "Two", true, true))), Duration::ZERO);
+        assert_eq!(wait(Some(song("Deezer", "One", false, true))), Duration::ZERO);
+        assert_eq!(wait(Some(song("Brave", "Video", true, false))), LONGEST_GAP);
+        assert_eq!(wait(Some(song("Brave", "Video", true, true))), Duration::ZERO);
+        assert_eq!(wait_for(None, None), Duration::ZERO);
     }
 
     #[test]

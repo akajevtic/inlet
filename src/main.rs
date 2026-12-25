@@ -177,6 +177,7 @@ struct App {
     hover: Hover,
     open: Spring,
     wide: Spring,
+    waiting: Option<(String, Instant)>,
     tints: (render::Tint, render::Tint),
     fade: Spring,
     scale: f32,
@@ -254,6 +255,7 @@ impl App {
             hover: Hover::default(),
             open: Spring::default(),
             wide: Spring::default(),
+            waiting: None,
             tints: (render::tint(None), render::tint(None)),
             fade: Spring::default(),
             scale,
@@ -749,6 +751,9 @@ impl App {
             self.covered = full_screen_in_front(self.hwnd);
         }
         self.count_down();
+        if self.waiting.is_some() {
+            self.refresh();
+        }
         if self.retranslate && self.last_key.elapsed().as_millis() >= TYPING_PAUSE_MS {
             self.retranslate = false;
             self.assistant.translate_changes();
@@ -956,7 +961,21 @@ impl App {
             Some(Hit::Volume(_)) => Some(self.snapshot.volume),
             _ => None,
         };
-        self.snapshot = self.media.snapshot();
+        let fresh = self.media.snapshot();
+        let wait = media::wait_for(self.snapshot.track.as_ref(), fresh.track.as_ref());
+        if !wait.is_zero() {
+            let title = fresh.track.as_ref().map_or("", |track| track.title.as_str());
+            let started = match &self.waiting {
+                Some((waited, started)) if waited == title => *started,
+                _ => Instant::now(),
+            };
+            self.waiting = Some((title.to_string(), started));
+            if started.elapsed() < wait {
+                return;
+            }
+        }
+        self.waiting = None;
+        self.snapshot = fresh;
         if let Some(volume) = dragged {
             self.snapshot.volume = volume;
         }
