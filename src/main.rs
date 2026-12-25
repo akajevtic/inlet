@@ -68,7 +68,7 @@ use layout::{Hit, Page};
 use lyrics::{Lyrics, WM_LYRICS};
 use media::{Command, Media, Snapshot, WM_MEDIA};
 use motion::Spring;
-use render::{Scene, Surface};
+use render::{Change, Scene, Surface};
 use report::Report;
 use screen::WM_SCREEN;
 use settings::{Card, Settings, Spot};
@@ -171,6 +171,9 @@ struct App {
     bubble: Spring,
     called: Option<layout::Rect>,
     page: Page,
+    from: (Page, f32),
+    forward: bool,
+    turn: Spring,
     reach: (f32, f32),
     width: Spring,
     height: Spring,
@@ -224,6 +227,9 @@ impl App {
         height.finish();
         let preview =
             [layout::PREVIEW.0, layout::PREVIEW.1].map(|side| (side * scale).ceil() as u32);
+        let mut turn = Spring::default();
+        turn.set_target(1.0);
+        turn.finish();
         let settings = Settings::load();
         let (scans, scanned) = channel();
         Ok(Self {
@@ -255,6 +261,9 @@ impl App {
             bubble: Spring::default(),
             called: None,
             page: Page::Music,
+            from: (Page::Music, 0.0),
+            forward: true,
+            turn,
             reach: Page::Music.size(),
             width,
             height,
@@ -552,7 +561,22 @@ impl App {
         self.let_through(since.elapsed().as_millis() < CATCH_MS);
     }
 
+    fn start_turn(&mut self, page: Page) {
+        if page == self.page {
+            return;
+        }
+        let place = |page: Page| self.pages.iter().position(|known| *known == page);
+        self.forward = place(page) >= place(self.page);
+        self.from = (self.page, self.scroll);
+        self.turn = Spring::default();
+        self.turn.set_target(1.0);
+        if self.open.value() < 0.5 {
+            self.turn.finish();
+        }
+    }
+
     fn turn_to(&mut self, page: Page) {
+        self.start_turn(page);
         let (old, new) = (self.page.size(), page.size());
         self.reach = (old.0.max(new.0), old.1.max(new.1));
         self.page = page;
@@ -563,7 +587,9 @@ impl App {
         if page.field().is_none() {
             self.stop_typing();
         }
-        self.monitor.rest();
+        if matches!(page, Page::System | Page::Widgets) {
+            self.monitor.rest();
+        }
         if page == Page::Agents {
             self.agents.look();
         }
@@ -880,6 +906,7 @@ impl App {
             &mut self.line,
             &mut self.fade,
             &mut self.bubble,
+            &mut self.turn,
         ];
         self.animating = springs.iter().any(|spring| !spring.settled());
         if self.animating {
@@ -902,6 +929,12 @@ impl App {
 
     fn draw(&mut self) {
         let scene = Scene {
+            turn: Change {
+                from: self.from.0,
+                scroll: self.from.1,
+                part: self.turn.value(),
+                forward: self.forward,
+            },
             open: self.open.value(),
             wide: self.wide.value(),
             strip: self.strip.value(),

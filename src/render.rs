@@ -40,6 +40,7 @@ const LYRIC_SIZE: f32 = 14.0;
 const TIGHTEST: f32 = 0.76;
 const FITTED_LINES: usize = 4;
 const FADE: f32 = 26.0;
+const SLIDE: f32 = 56.0;
 const SELECTION: [f32; 3] = [0.2, 0.45, 0.95];
 const BOX: f32 = 0.085;
 const GLASS: f32 = 0.95;
@@ -72,7 +73,17 @@ pub fn tint(track: Option<&Track>) -> Tint {
     art.map_or([BLACK, DUSK[0], DUSK[1]], |art| [art.accent, art.shades[0], art.shades[1]])
 }
 
+#[derive(Clone, Copy)]
+pub struct Change {
+    pub from: Page,
+    pub scroll: f32,
+    pub part: f32,
+    pub forward: bool,
+}
+
+#[derive(Clone, Copy)]
 pub struct Scene<'a> {
+    pub turn: Change,
     pub tint: Tint,
     pub open: f32,
     pub wide: f32,
@@ -363,14 +374,21 @@ impl Surface {
             let track = scene.snapshot.track.as_ref();
             let closed = (1.0 - scene.open * 2.5).clamp(0.0, 1.0);
             let wide = scene.wide.clamp(0.0, 1.0);
-            let stays =
-                |stays: bool| if stays { wide.max(scene.open.min(1.0)) } else { wide * closed };
+            let (going, coming) = passing(scene.turn.part);
+            let stays = |on: fn(Page) -> bool| {
+                let kept = match (on(scene.turn.from), on(scene.page)) {
+                    (true, true) => 1.0,
+                    (true, false) => going,
+                    (false, true) => coming,
+                    (false, false) => 0.0,
+                };
+                mix(wide * closed, wide.max(scene.open.min(1.0)), kept)
+            };
 
             if let Some(track) = track {
-                let player = scene.page.player();
                 self.glow(scene.tint[0], body, (1.0 - scene.open) * scene.wide)?;
-                self.album(track, body, origin, scene, stays(player.is_some()))?;
-                self.bars(track, body, origin, scene, stays(scene.page == Page::Music));
+                self.album(track, body, scene, stays(|page| page.player().is_some()))?;
+                self.bars(track, body, scene, stays(|page| page == Page::Music));
             }
             if closed > 0.0 {
                 let now = GetLocalTime();
@@ -384,44 +402,66 @@ impl Surface {
                 }
             }
             if shown > 0.0 {
+                let side = if scene.turn.forward { SLIDE } else { -SLIDE };
+                if going > 0.0 && scene.dropping.is_none() {
+                    let old = Scene {
+                        page: scene.turn.from,
+                        scroll: scene.turn.scroll,
+                        hot: None,
+                        typing: false,
+                        ..*scene
+                    };
+                    self.page(&old, -side * scene.turn.part, going * shown)?;
+                }
+                self.page(scene, side * (1.0 - scene.turn.part), coming * shown)?;
                 self.target.SetTransform(&Matrix3x2::translation(origin, layout::GAP));
                 if scene.hot == Some(Hit::Grip) {
                     self.pill(&layout::handle(scene.page), WHITE, 0.4 * shown);
                 }
-                match (scene.page, track) {
-                    _ if scene.dropping.is_some() => self.drop_zones(scene, shown),
-                    (Page::Music, Some(track)) => {
-                        self.header(shown)?;
-                        self.player(track, &layout::PLAYER, scene, shown)?;
-                        self.volume(scene, shown);
-                    }
-                    (Page::Music, None) => {
-                        self.header(shown)?;
-                        let middle = Rect::new(0.0, 60.0, scene.page.size().0, 80.0);
-                        self.centered("Nothing playing", &self.fonts.body, &middle, 0.65 * shown);
-                    }
-                    (Page::Lyrics, Some(track)) => {
-                        self.player(track, &layout::SMALL_PLAYER, scene, shown)?;
-                        self.lyrics(scene, shown)?;
-                    }
-                    (Page::Lyrics, None) => {
-                        let middle = Rect::new(0.0, 0.0, scene.page.size().0, 170.0);
-                        self.centered("Nothing playing", &self.fonts.body, &middle, 0.65 * shown);
-                    }
-                    (Page::Shelf | Page::Launch, _) => self.tiles(scene, shown)?,
-                    (Page::Clipboard, _) => self.clips(scene, shown)?,
-                    (Page::Widgets, _) => self.widgets(scene, shown)?,
-                    (Page::Calendar, _) => self.calendar(shown),
-                    (Page::System, _) => self.system(scene, shown),
-                    (Page::Settings, _) => self.settings(scene, shown)?,
-                    (Page::Focus, _) => self.focus(scene, shown),
-                    (Page::Agents, _) => self.agents(scene, shown),
-                    _ if !scene.assistant.ready() => self.key_setup(scene, shown),
-                    (Page::Ask, _) => self.ask(scene, shown)?,
-                    (Page::Translate, _) => self.translate(scene, shown)?,
-                }
                 self.dots(scene, shown);
                 self.target.SetTransform(&Matrix3x2::identity());
+            }
+            Ok(())
+        }
+    }
+
+    unsafe fn page(&self, scene: &Scene, away: f32, shown: f32) -> Result<()> {
+        unsafe {
+            let away = (away * self.scale).round() / self.scale;
+            let origin = self.middle - scene.page.size().0 / 2.0 + away;
+            let track = scene.snapshot.track.as_ref();
+            self.target.SetTransform(&Matrix3x2::translation(origin, layout::GAP));
+            match (scene.page, track) {
+                _ if scene.dropping.is_some() => self.drop_zones(scene, shown),
+                (Page::Music, Some(track)) => {
+                    self.header(shown)?;
+                    self.player(track, &layout::PLAYER, scene, shown)?;
+                    self.volume(scene, shown);
+                }
+                (Page::Music, None) => {
+                    self.header(shown)?;
+                    let middle = Rect::new(0.0, 60.0, scene.page.size().0, 80.0);
+                    self.centered("Nothing playing", &self.fonts.body, &middle, 0.65 * shown);
+                }
+                (Page::Lyrics, Some(track)) => {
+                    self.player(track, &layout::SMALL_PLAYER, scene, shown)?;
+                    self.lyrics(scene, shown)?;
+                }
+                (Page::Lyrics, None) => {
+                    let middle = Rect::new(0.0, 0.0, scene.page.size().0, 170.0);
+                    self.centered("Nothing playing", &self.fonts.body, &middle, 0.65 * shown);
+                }
+                (Page::Shelf | Page::Launch, _) => self.tiles(scene, shown)?,
+                (Page::Clipboard, _) => self.clips(scene, shown)?,
+                (Page::Widgets, _) => self.widgets(scene, shown)?,
+                (Page::Calendar, _) => self.calendar(shown),
+                (Page::System, _) => self.system(scene, shown),
+                (Page::Settings, _) => self.settings(scene, shown)?,
+                (Page::Focus, _) => self.focus(scene, shown),
+                (Page::Agents, _) => self.agents(scene, shown),
+                _ if !scene.assistant.ready() => self.key_setup(scene, shown),
+                (Page::Ask, _) => self.ask(scene, shown)?,
+                (Page::Translate, _) => self.translate(scene, shown)?,
             }
             Ok(())
         }
@@ -650,7 +690,7 @@ impl Surface {
                 let part = |x: f32, w: f32| Rect { x: row.x + x, w, ..row };
                 let dot = Rect::new(row.x, row.y + row.h / 2.0 - 4.0, 8.0, 8.0);
                 self.pill(&dot, signal(session.state), shown);
-                self.text(&session.project, &self.fonts.closed, &part(16.0, 98.0), shown);
+                self.text(&session.project, &self.fonts.closed, &part(16.0, 122.0), shown);
                 let detail = match (session.state, session.detail.as_str()) {
                     (Doing::Working, "") => "Thinking",
                     (Doing::Stopped, _) => "Interrupted",
@@ -658,7 +698,7 @@ impl Surface {
                     (_, detail) => detail,
                 };
                 let bright = if session.state == Doing::Waiting { 1.0 } else { 0.7 };
-                self.text(detail, &self.fonts.body, &part(120.0, 188.0), bright * shown);
+                self.text(detail, &self.fonts.body, &part(144.0, 168.0), bright * shown);
                 let time = age(now.duration_since(session.since));
                 let note = format!("{} · {time}", session.agent.short_name());
                 let end = DWRITE_TEXT_ALIGNMENT_TRAILING;
@@ -1038,12 +1078,17 @@ impl Surface {
     }
 
     unsafe fn dots(&self, scene: &Scene, shown: f32) {
+        let part = scene.turn.part.clamp(0.0, 1.0);
         for (index, page) in scene.pages.iter().enumerate() {
             let cell = layout::dot(scene.page, scene.pages.len(), index);
-            let width = if *page == scene.page { 12.0 } else { 4.0 };
-            let place = Rect::new(cell.x + (cell.w - width) / 2.0, cell.y + 4.0, width, 4.0);
-            let bright = *page == scene.page || scene.hot == Some(Hit::Page(index));
-            unsafe { self.pill(&place, WHITE, if bright { 1.0 } else { 0.35 } * shown) };
+            let on = |chosen: Page| if *page == chosen { 1.0 } else { 0.0 };
+            let chosen = mix(on(scene.turn.from), on(scene.page), part);
+            let width = mix(4.0, 12.0, chosen);
+            let top = cell.y - scene.page.size().1 + scene.size.1 + 4.0;
+            let place = Rect::new(cell.x + (cell.w - width) / 2.0, top, width, 4.0);
+            let hot = scene.hot == Some(Hit::Page(index));
+            let bright = if hot { 1.0 } else { mix(0.35, 1.0, chosen) };
+            unsafe { self.pill(&place, WHITE, bright * shown) };
         }
     }
 
@@ -1290,11 +1335,25 @@ impl Surface {
         }
     }
 
+    fn moved(&self, scene: &Scene, find: impl Fn(Page) -> Option<Rect>) -> Rect {
+        let find = |page: Page| {
+            let origin = self.middle - page.size().0 / 2.0;
+            find(page).map(|place| Rect { x: place.x + origin, y: place.y + layout::GAP, ..place })
+        };
+        let side = if scene.turn.forward { SLIDE } else { -SLIDE };
+        let part = scene.turn.part;
+        match (find(scene.turn.from), find(scene.page)) {
+            (Some(from), Some(to)) => from.mix(&to, part),
+            (Some(from), None) => Rect { x: from.x - side * part, ..from },
+            (None, Some(to)) => Rect { x: to.x + side * (1.0 - part), ..to },
+            (None, None) => find(Page::Music).unwrap_or(layout::PLAYER.art),
+        }
+    }
+
     unsafe fn album(
         &mut self,
         track: &Track,
         body: &Rect,
-        origin: f32,
         scene: &Scene,
         opacity: f32,
     ) -> Result<()> {
@@ -1302,8 +1361,7 @@ impl Surface {
             let side = mix(20.0, 30.0, scene.strip);
             let top = (layout::closed(scene.wide, scene.strip).1 - side) / 2.0;
             let small = Rect::new(body.x + 8.0, top, side, side);
-            let art = scene.page.player().unwrap_or(&layout::PLAYER).art;
-            let large = Rect { x: art.x + origin, y: art.y + layout::GAP, ..art };
+            let large = self.moved(scene, |page| page.player().map(|player| player.art));
             let place = small.mix(&large, scene.open);
             let radius = mix(5.0, 9.0, scene.open).max(0.0);
             let rounded =
@@ -1396,11 +1454,10 @@ impl Surface {
         }
     }
 
-    unsafe fn bars(&self, track: &Track, body: &Rect, origin: f32, scene: &Scene, opacity: f32) {
+    unsafe fn bars(&self, track: &Track, body: &Rect, scene: &Scene, opacity: f32) {
         let top = layout::closed(scene.wide, scene.strip).1 / 2.0 - 7.0;
         let small = Rect::new(body.x + body.w - 28.0, top, 18.0, 14.0);
-        let large =
-            Rect { x: layout::BARS.x + origin, y: layout::BARS.y + layout::GAP, ..layout::BARS };
+        let large = self.moved(scene, |page| (page == Page::Music).then_some(layout::BARS));
         let place = small.mix(&large, scene.open);
         let step = place.w / 5.0;
         for (index, (speed, shift)) in
@@ -1693,6 +1750,10 @@ fn signal(state: Doing) -> [f32; 3] {
         Doing::Failed => [1.0, 0.36, 0.33],
         Doing::Stopped => [0.55; 3],
     }
+}
+
+fn passing(part: f32) -> (f32, f32) {
+    ((1.0 - part * 2.0).clamp(0.0, 1.0), (part * 1.6 - 0.6).clamp(0.0, 1.0))
 }
 
 fn strip_opacity(away: f32) -> f32 {

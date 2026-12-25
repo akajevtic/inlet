@@ -17,7 +17,7 @@ Made for Windows 11, 64-bit. Remove it in Windows Settings, under Apps. Your set
 - **Music:** cover, title, position and controls for the player Windows reports, and the volume of that program only
 - **Lyrics:** synced lyrics. While this page is chosen, the closed notch keeps the current and the next line on the screen. Without lyrics, or 10 seconds after a pause, it is the usual closed notch
 - **Ask** and **Translate:** Google Gemini with your own key
-- **Agents:** what Claude Code and Codex are doing, one row for each session. A small note next to the notch says when one is done or needs you. Click it to open the page
+- **Agents:** what Claude Code and Codex are doing, one row for each session, named after its project or, without one, its title. A small note next to the notch says when one is done or needs you. Click it to open the page
 - **Focus:** a timer that stays visible in the closed notch
 - **Shelf:** drop files, drag them out again later
 - **Clipboard:** recent texts and images, and "Scan text", which reads text from a part of the screen

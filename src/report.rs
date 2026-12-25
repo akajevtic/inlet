@@ -1,4 +1,6 @@
-use std::io::Read;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 
 use windows::Win32::Foundation::{FILETIME, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -16,6 +18,8 @@ const LARGEST_INPUT: u64 = 64 << 20;
 const ANSWER_MS: u32 = 1000;
 const LONGEST_NAME: usize = 60;
 const LONGEST_DETAIL: usize = 160;
+const TITLE_ROOM: u64 = 512 << 10;
+const NAMELESS: &str = "New chat";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -101,18 +105,50 @@ impl Report {
             "SessionEnd" => (Kind::End, String::new()),
             _ => return None,
         };
-        let folder = folder.or_else(|| input.text("cwd")).unwrap_or_default();
-        let project = folder.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next();
+        let project = [folder, input.text("cwd")]
+            .into_iter()
+            .flatten()
+            .find_map(|folder| project(&folder))
+            .or_else(|| input.text("session_title"))
+            .or_else(|| title(Path::new(&input.text("transcript_path")?)))
+            .unwrap_or_else(|| NAMELESS.to_string());
         Some(Self {
             agent,
             kind,
             helper: input.get("agent_id").is_some(),
             time,
             session: short(&input.text("session_id")?, LONGEST_NAME),
-            project: short(project.unwrap_or_default(), LONGEST_NAME),
+            project: short(&project, LONGEST_NAME),
             detail: short(&detail, LONGEST_DETAIL),
         })
     }
+}
+
+fn project(folder: &str) -> Option<String> {
+    let folder = folder.split_once("/.claude/worktrees/").map_or(folder, |(main, _)| main);
+    let folder = folder.split_once("\\.claude\\worktrees\\").map_or(folder, |(main, _)| main);
+    let folder = Path::new(folder);
+    let temporary = |name: &str| name == "scratch-workspaces" || name.starts_with("scratch-20");
+    let home = std::env::var_os("USERPROFILE");
+    if folder.iter().any(|part| part.to_str().is_some_and(temporary))
+        || folder.starts_with(std::env::temp_dir())
+        || home.is_some_and(|home| folder == Path::new(&home))
+    {
+        return None;
+    }
+    let root = folder.ancestors().find(|parent| parent.join(".git").exists());
+    Some(root.unwrap_or(folder).file_name()?.to_string_lossy().into_owned())
+}
+
+fn title(transcript: &Path) -> Option<String> {
+    let mut file = File::open(transcript).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(TITLE_ROOM);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut end = Vec::new();
+    file.take(TITLE_ROOM).read_to_end(&mut end).ok()?;
+    let end = String::from_utf8_lossy(&end);
+    let lines = end.lines().rev().filter(|line| line.contains("\"customTitle\""));
+    lines.filter_map(Value::parse).find_map(|line| line.text("customTitle"))
 }
 
 fn short(text: &str, most: usize) -> String {
@@ -226,6 +262,36 @@ mod tests {
         assert_eq!((report.project.as_str(), report.session.as_str()), ("Inlet", "s1"));
         assert!(report.helper);
         assert_eq!(Report::read(&report.write()), Some(report));
+    }
+
+    #[test]
+    fn a_project_is_named_after_its_repository() {
+        let folder = std::env::current_dir().unwrap().join("src");
+        assert_eq!(project(folder.to_str().unwrap()).unwrap().to_lowercase(), "inlet");
+        assert_eq!(project("C:\\none\\shop\\.claude\\worktrees\\a-1").unwrap(), "shop");
+        assert_eq!(project("C:\\none\\site\\").unwrap(), "site");
+        assert_eq!(project("C:\\x\\scratch-workspaces\\a\\b"), None);
+        assert_eq!(project("C:\\x\\scratch-2026-12-24-9ec811"), None);
+        assert_eq!(project(std::env::temp_dir().join("a").to_str().unwrap()), None);
+    }
+
+    #[test]
+    fn a_session_without_a_project_has_its_title() {
+        let file = std::env::temp_dir().join(format!("inlet-title-{}.jsonl", std::process::id()));
+        let line = |title: &str| format!(r#"{{"type":"custom-title","customTitle":"{title}"}}"#);
+        let text = format!("{}\n{{\"a\":1}}\n{}\n{{\"cut", line("Old"), line("New one"));
+        std::fs::write(&file, text).unwrap();
+        let path = file.to_str().unwrap().replace('\\', "/");
+        let read = |more: &str| {
+            understood(&format!(
+                r#"{{"session_id":"s","cwd":"C:/a/scratch-2026-1","hook_event_name":"Stop"{more}}}"#
+            ))
+            .project
+        };
+        assert_eq!(read(&format!(r#","transcript_path":"{path}""#)), "New one");
+        assert_eq!(read(r#","session_title":"Given""#), "Given");
+        assert_eq!(read(""), NAMELESS);
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]

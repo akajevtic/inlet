@@ -116,6 +116,7 @@ impl Agents {
         }
         session.time = report.time;
         session.heard = now;
+        session.project = report.project;
         let state = match report.kind {
             Kind::Prompt | Kind::Tool | Kind::Result => State::Working,
             Kind::Ask => State::Waiting,

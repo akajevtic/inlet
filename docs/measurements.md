@@ -108,3 +108,16 @@ Taken on 2026-12-25 with a release build that draws outside the screen and gets 
 | One report from an agent program | 11 to 24 ms |
 
 Claude Code 2.1.355 and Codex 0.162.1 ran with the hooks Inlet wrote, against a made-up model on the same computer. Start, tool and end of a task arrived from both. A permission question was only tried with a made-up report, and approving the hooks in Codex with `/hooks` was skipped with its command line switch.
+
+## Version 1.0.0
+
+Taken on 2026-12-25 in the same way, side by side with version 0.2.0. Both turned through 12 pages six times, one page every 0.4 seconds.
+
+| | 1.0.0 with moving pages | 0.2.0 |
+|---|---|---|
+| Memory open, before turning | 12.9 to 13.4 MB | 12.6 to 13.6 MB |
+| Memory while turning | 15.3 to 17.3 MB | 14.5 to 17.3 MB |
+| Memory collapsed again | 16.6 to 17.4 MB | 15.7 to 15.8 MB |
+| CPU while turning without a pause | 23 to 42% of one core | 24 to 25% of one core |
+
+One turn draws about 40 frames.
