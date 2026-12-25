@@ -64,6 +64,7 @@ pub enum Hit {
     MyLocation,
     Found(usize),
     Chip(usize),
+    Grip,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -264,6 +265,34 @@ pub const OPEN_RADIUS: f32 = 32.0;
 pub const CLOSED_RADIUS: f32 = 13.0;
 pub const CLOSED_EAR: f32 = 6.0;
 pub const OVERSHOOT: f32 = 24.0;
+
+pub const HOME: (f32, f32) = (0.5, 0.0);
+pub const GRIP: f32 = 36.0;
+
+pub fn handle(page: Page) -> Rect {
+    Rect::new(page.size().0 / 2.0 - 18.0, 5.0, 36.0, 4.0)
+}
+
+pub fn place(area: &Rect, share: (f32, f32), size: (f32, f32), gap: f32) -> Rect {
+    let room = (area.w - size.0 - 2.0 * gap, area.h - size.1 - 2.0 * gap);
+    let (x, y) = (area.x + gap + share.0 * room.0, area.y + gap + share.1 * room.1);
+    Rect::new(x, y, size.0, size.1)
+}
+
+pub fn share(area: &Rect, corner: (f32, f32), size: (f32, f32), gap: f32) -> (f32, f32) {
+    let room = (area.w - size.0 - 2.0 * gap, area.h - size.1 - 2.0 * gap);
+    let part = |from: f32, room: f32| ((from - gap) / room.max(1.0)).clamp(0.0, 1.0);
+    (part(corner.0 - area.x, room.0), part(corner.1 - area.y, room.1))
+}
+
+pub fn covers(area: &Rect, share: (f32, f32), open: (f32, f32), x: f32, y: f32) -> bool {
+    let (mut near_x, mut near_y) = (x, y);
+    if area.contains(x, y) {
+        near_x = x.clamp(area.x + GAP, area.x + area.w - GAP - 1.0);
+        near_y = y.clamp(area.y + GAP, area.y + area.h - GAP - 1.0);
+    }
+    place(area, share, open, GAP).contains(near_x, near_y)
+}
 
 pub const HEADER: Rect = Rect::new(60.0, 19.0, 300.0, 20.0);
 pub const BARS: Rect = Rect::new(359.0, 21.0, 21.0, 16.0);
@@ -512,6 +541,37 @@ mod tests {
             assert_eq!(drop_zone(place.x), page);
             assert_eq!(drop_zone(place.x + place.w), page);
         }
+    }
+
+    const SCREEN: Rect = Rect::new(-1920.0, 40.0, 1920.0, 1040.0);
+
+    #[test]
+    fn a_moved_notch_stays_where_it_is_put() {
+        let size = Page::Music.size();
+        let part = share(&SCREEN, (-900.0, 500.0), size, GAP);
+        let there = place(&SCREEN, part, size, GAP);
+        assert!((there.x + 900.0).abs() < 0.01 && (there.y - 500.0).abs() < 0.01);
+        assert_eq!(share(&SCREEN, (-5000.0, -5000.0), size, GAP), (0.0, 0.0));
+        assert_eq!(share(&SCREEN, (5000.0, 5000.0), size, GAP), (1.0, 1.0));
+    }
+
+    #[test]
+    fn a_moved_notch_never_leaves_the_screen() {
+        for part in [HOME, (0.0, 0.0), (1.0, 1.0), (0.01, 0.99), (0.3, 0.7)] {
+            for (size, gap) in [(IDLE, 0.0), (PLAYING, 0.0), (WIDEST, GAP)] {
+                let body = place(&SCREEN, part, size, gap);
+                assert!(body.x >= SCREEN.x && body.x + body.w <= SCREEN.x + SCREEN.w);
+                assert!(body.y >= SCREEN.y && body.y + body.h <= SCREEN.y + SCREEN.h);
+            }
+        }
+    }
+
+    #[test]
+    fn the_gap_beside_the_screen_edge_belongs_to_the_open_notch() {
+        assert!(covers(&SCREEN, HOME, WIDEST, -960.0, 40.0));
+        assert!(!covers(&SCREEN, HOME, WIDEST, -960.0, 39.0));
+        assert!(covers(&SCREEN, (1.0, 1.0), WIDEST, -1.0, 1079.0));
+        assert!(!covers(&SCREEN, (0.5, 0.5), WIDEST, -960.0, 40.0));
     }
 
     #[test]

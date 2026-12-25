@@ -158,15 +158,31 @@ impl Surface {
         }
     }
 
-    pub fn present(&mut self, hwnd: HWND, center: i32, top: i32, scene: &Scene) -> Result<()> {
+    pub fn present(
+        &mut self,
+        hwnd: HWND,
+        area: &Rect,
+        share: (f32, f32),
+        scene: &Scene,
+    ) -> Result<()> {
         let closed = mix(layout::IDLE.0, layout::PLAYING.0, scene.wide);
         let width = mix(closed, scene.size.0, scene.open);
         let height = mix(layout::IDLE.1, scene.size.1, scene.open);
-        let ear = layout::CLOSED_EAR * (1.0 - scene.open / DETACH).clamp(0.0, 1.0);
+        let resting = layout::place(area, share, (closed, layout::IDLE.1), 0.0);
+        let sides = (resting.x - area.x).min(area.x + area.w - resting.x - resting.w);
+        let attached = share.1 == 0.0 && sides >= layout::CLOSED_EAR;
+        let ear = if attached {
+            layout::CLOSED_EAR * (1.0 - scene.open / DETACH).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let detached = ((scene.open - DETACH) / (1.0 - DETACH)).max(0.0);
         let radius = mix(layout::CLOSED_RADIUS, layout::OPEN_RADIUS, scene.open).max(0.0);
-        let corner = layout::OPEN_RADIUS * detached.min(1.0);
-        let body = Rect::new((CANVAS_WIDTH - width) / 2.0, layout::GAP * detached, width, height);
+        let corner = if attached { layout::OPEN_RADIUS * detached.min(1.0) } else { radius };
+        let outline = if attached { detached.min(1.0) } else { 1.0 };
+        let gap = layout::GAP * detached;
+        let body = Rect::new((CANVAS_WIDTH - width) / 2.0, gap, width, height);
+        let there = layout::place(area, share, (width, height), gap);
 
         unsafe {
             self.target.BeginDraw();
@@ -177,8 +193,8 @@ impl Surface {
             self.target.PushAxisAlignedClip(&bounds(&body), D2D1_ANTIALIAS_MODE_ALIASED);
             self.content(&body, scene)?;
             self.target.PopAxisAlignedClip();
-            if detached > 0.0 {
-                self.brush.SetColor(&color(WHITE, 0.12 * detached.min(1.0)));
+            if outline > 0.0 {
+                self.brush.SetColor(&color(WHITE, 0.12 * outline));
                 self.target.DrawGeometry(&shape, &self.brush, 1.0, None);
             }
             self.target.EndDraw(None, None)?;
@@ -186,6 +202,8 @@ impl Surface {
             let left = ((body.x - ear - 1.0) * self.scale).floor() as i32;
             let right = ((body.x + body.w + ear + 1.0) * self.scale).ceil() as i32;
             let canvas = (CANVAS_WIDTH * self.scale / 2.0).round() as i32;
+            let center = ((there.x + there.w / 2.0) * self.scale).round() as i32;
+            let top = ((there.y - gap) * self.scale).round() as i32;
             UpdateLayeredWindow(
                 hwnd,
                 None,
@@ -275,6 +293,9 @@ impl Surface {
             }
             if shown > 0.0 {
                 self.target.SetTransform(&Matrix3x2::translation(origin, layout::GAP));
+                if scene.hot == Some(Hit::Grip) {
+                    self.pill(&layout::handle(scene.page), WHITE, 0.4 * shown);
+                }
                 match (scene.page, track) {
                     _ if scene.dropping.is_some() => self.drop_zones(scene, shown),
                     (Page::Music, Some(track)) => {

@@ -173,8 +173,9 @@ struct App {
     open: Spring,
     wide: Spring,
     scale: f32,
-    center: i32,
-    top: i32,
+    area: layout::Rect,
+    share: (f32, f32),
+    grab: (f32, f32),
     hot: Option<Hit>,
     drag: Option<Hit>,
     hidden: bool,
@@ -190,7 +191,7 @@ struct App {
 
 impl App {
     fn new(hwnd: HWND) -> Result<Self> {
-        let (scale, center, top) = placement();
+        let (scale, area) = placement();
         let now = Instant::now();
         let (mut width, mut height) = (Spring::default(), Spring::default());
         width.set_target(Page::Music.size().0);
@@ -245,8 +246,9 @@ impl App {
             open: Spring::default(),
             wide: Spring::default(),
             scale,
-            center,
-            top,
+            area,
+            share: layout::HOME,
+            grab: (0.0, 0.0),
             hot: None,
             drag: None,
             hidden: false,
@@ -262,14 +264,14 @@ impl App {
     }
 
     fn relocate(&mut self) {
-        let (scale, center, top) = placement();
+        let (scale, area) = placement();
         if scale != self.scale
             && let Ok(surface) = Surface::new(scale)
         {
             self.surface = surface;
             self.scale = scale;
         }
-        (self.center, self.top) = (center, top);
+        self.area = area;
         self.dirty = true;
     }
 
@@ -277,23 +279,21 @@ impl App {
         self.open.target() > 0.5
     }
 
+    fn pointer(&self, at: POINT) -> (f32, f32) {
+        (at.x as f32 / self.scale, at.y as f32 / self.scale)
+    }
+
     fn local(&self, at: POINT) -> (f32, f32) {
-        let left = self.center as f32 - self.page.size().0 * self.scale / 2.0;
-        let y = (at.y - self.top) as f32 / self.scale;
-        ((at.x as f32 - left) / self.scale, if self.is_open() { y - layout::GAP } else { y })
+        let (x, y) = self.pointer(at);
+        let body = layout::place(&self.area, self.share, self.page.size(), layout::GAP);
+        (x - body.x, y - body.y)
     }
 
     fn covers(&self, at: POINT) -> bool {
-        let (x, y) = self.local(at);
-        let (width, height) = if self.is_open() {
-            self.reach
-        } else if self.wide.target() > 0.5 {
-            layout::PLAYING
-        } else {
-            layout::IDLE
-        };
-        let top = if self.is_open() { -layout::GAP } else { 0.0 };
-        (x - self.page.size().0 / 2.0).abs() <= width / 2.0 && (top..height).contains(&y)
+        let (x, y) = self.pointer(at);
+        let closed = if self.wide.target() > 0.5 { layout::PLAYING } else { layout::IDLE };
+        layout::place(&self.area, self.share, closed, 0.0).contains(x, y)
+            || (self.is_open() && layout::covers(&self.area, self.share, self.reach, x, y))
     }
 
     fn hit(&self, at: POINT) -> Option<Hit> {
@@ -308,6 +308,10 @@ impl App {
             .or_else(item)
             .or_else(widget)
             .filter(|hit| self.allowed(*hit))
+            .or_else(|| {
+                let strip = layout::Rect::new(0.0, 0.0, self.page.size().0, layout::GRIP);
+                strip.contains(x, y).then_some(Hit::Grip)
+            })
     }
 
     fn widget(&self, x: f32, y: f32) -> Option<Hit> {
@@ -819,7 +823,7 @@ impl App {
             clocks: &self.clocks,
             monitor: &self.monitor,
         };
-        if self.surface.present(self.hwnd, self.center, self.top, &scene).is_err()
+        if self.surface.present(self.hwnd, &self.area, self.share, &scene).is_err()
             && let Ok(surface) = Surface::new(self.scale)
         {
             self.surface = surface;
@@ -942,6 +946,14 @@ impl App {
                     SetCapture(self.hwnd);
                 }
             }
+            Hit::Grip => {
+                self.drag = Some(hit);
+                self.hot = Some(hit);
+                self.grab = self.local(at);
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
             Hit::Page(index) => self.turn_to(self.pages[index]),
             Hit::Field => {
                 self.start_typing();
@@ -1033,8 +1045,15 @@ impl App {
         if self.selecting {
             return self.point_caret(at, true);
         }
-        if self.page == Page::Settings {
+        if self.lifted.is_some() && self.page == Page::Settings {
             return self.rearrange(at);
+        }
+        if self.drag == Some(Hit::Grip) {
+            let (x, y) = self.pointer(at);
+            let corner = (x - self.grab.0, y - self.grab.1);
+            self.share = layout::share(&self.area, corner, self.page.size(), layout::GAP);
+            self.dirty = true;
+            return;
         }
         let (x, _) = self.local(at);
         match &mut self.drag {
@@ -1102,7 +1121,7 @@ fn animations_enabled() -> bool {
     enabled.as_bool()
 }
 
-fn placement() -> (f32, i32, i32) {
+fn placement() -> (f32, layout::Rect) {
     unsafe {
         let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
         let mut info =
@@ -1110,8 +1129,11 @@ fn placement() -> (f32, i32, i32) {
         let _ = GetMonitorInfoW(monitor, &mut info);
         let (mut dpi, mut unused) = (96, 96);
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused);
-        let area = info.rcMonitor;
-        (dpi as f32 / 96.0, (area.left + area.right) / 2, area.top)
+        let scale = dpi as f32 / 96.0;
+        let (left, right) =
+            (info.rcMonitor.left as f32 / scale, info.rcMonitor.right as f32 / scale);
+        let (top, bottom) = (info.rcMonitor.top as f32 / scale, info.rcWork.bottom as f32 / scale);
+        (scale, layout::Rect::new(left, top, right - left, bottom - top))
     }
 }
 
