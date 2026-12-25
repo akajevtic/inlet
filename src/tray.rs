@@ -13,6 +13,7 @@ const WM_TRAY: u32 = WM_APP + 2;
 const HIDE: usize = 1;
 const FORGET: usize = 2;
 const EXIT: usize = 3;
+const START: usize = 4;
 const ICON_SIZE: i32 = 32;
 
 thread_local! {
@@ -115,6 +116,9 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
         let menu = CreatePopupMenu()?;
         let checked = if crate::is_hidden() { MF_CHECKED } else { MF_UNCHECKED };
         AppendMenuW(menu, MF_STRING | checked, HIDE, w!("Hide notch"))?;
+        let starts = crate::startup::is_on();
+        let checked = if starts { MF_CHECKED } else { MF_UNCHECKED };
+        AppendMenuW(menu, MF_STRING | checked, START, w!("Start with Windows"))?;
         if crate::has_key() {
             AppendMenuW(menu, MF_STRING, FORGET, w!("Remove Gemini key"))?;
         }
@@ -127,6 +131,9 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
         DestroyMenu(menu)?;
         match chosen.0 as usize {
             HIDE => crate::toggle_hidden(),
+            START => {
+                let _ = crate::startup::set(!starts);
+            }
             FORGET => crate::forget_key(),
             EXIT => PostQuitMessage(0),
             _ => {}

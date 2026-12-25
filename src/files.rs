@@ -1,7 +1,6 @@
-use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::{fs, thread};
+use std::thread;
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -13,12 +12,11 @@ use windows::core::{HSTRING, PCWSTR};
 
 use crate::layout::Page;
 use crate::picture::{self, Picture};
-use crate::vault;
+use crate::store;
 
 pub const WM_FILES: u32 = WM_APP + 6;
 pub const MOST: usize = 100;
 const STORE: &str = "files.txt";
-const DAMAGED: &str = "files.damaged.txt";
 const SHELF: &str = "shelf";
 const LAUNCH: &str = "launch";
 const HIDDEN_ENDINGS: [&str; 3] = ["lnk", "url", "exe"];
@@ -61,7 +59,7 @@ pub struct Files {
 impl Files {
     pub fn new(hwnd: HWND) -> Self {
         let (looks, inbox) = channel();
-        let (shelf, launch) = load();
+        let (shelf, launch) = store::load(STORE, parse).unwrap_or_default();
         Self { window: hwnd.0 as isize, looks, inbox, shelf, launch }
     }
 
@@ -93,11 +91,7 @@ impl Files {
     }
 
     fn save(&self) {
-        let _ = vault::place(STORE).and_then(|path| {
-            let fresh = path.with_extension("new");
-            fs::write(&fresh, write(&self.shelf, &self.launch))?;
-            fs::rename(fresh, path)
-        });
+        let _ = store::save(STORE, &write(&self.shelf, &self.launch));
     }
 
     pub fn show(&mut self, page: Page, icon: u32) {
@@ -164,18 +158,6 @@ fn add(items: &mut Vec<Item>, paths: &[String]) {
             items.push(Item::new(path));
         }
     }
-}
-
-fn load() -> (Vec<Item>, Vec<Item>) {
-    let Ok(path) = vault::place(STORE) else { return Default::default() };
-    let text = match fs::read(&path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Default::default(),
-        read => read.ok().and_then(|bytes| String::from_utf8(bytes).ok()),
-    };
-    text.and_then(|text| parse(&text)).unwrap_or_else(|| {
-        let _ = fs::copy(&path, path.with_file_name(DAMAGED));
-        Default::default()
-    })
 }
 
 fn write(shelf: &[Item], launch: &[Item]) -> String {

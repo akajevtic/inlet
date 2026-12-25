@@ -13,6 +13,7 @@ use windows::core::{HSTRING, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::assistant::{Assistant, Key, LANGUAGES, Status, Turn, split_translation};
+use crate::clock::{Clocks, first_day_of_week, month};
 use crate::editor::Editor;
 use crate::files::{Files, Look, MOST};
 use crate::history::{Content, History};
@@ -20,7 +21,10 @@ use crate::layout::{self, Hit, Page, Player, Rect, mix};
 use crate::lyrics::{Line, Lyrics, State};
 use crate::media::{Art, Snapshot, Track};
 use crate::picture::Picture;
+use crate::settings::{Card, Settings, Spot};
+use crate::system::{Monitor, rate_text};
 use crate::timer::Timer;
+use crate::weather::{Found, State as Sky, Weather};
 
 const CANVAS_WIDTH: f32 = layout::WIDEST.0 + 2.0 * layout::OVERSHOOT;
 const CANVAS_HEIGHT: f32 = layout::WIDEST.1 + layout::GAP + layout::OVERSHOOT;
@@ -32,9 +36,24 @@ const SELECTION: [f32; 3] = [0.2, 0.45, 0.95];
 const BOX: [f32; 3] = [0.085; 3];
 const WHITE: [f32; 3] = [1.0; 3];
 const CLIP_LETTERS: usize = 160;
-const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const MONTHS: [&str; 12] =
-    ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const BLACK: [f32; 3] = [0.0; 3];
+const GIB: f64 = (1u64 << 30) as f64;
+const DAYS: [&str; 7] =
+    ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
 
 pub struct Scene<'a> {
     pub open: f32,
@@ -56,6 +75,11 @@ pub struct Scene<'a> {
     pub history: &'a History,
     pub scroll: f32,
     pub dropping: Option<Page>,
+    pub pages: &'a [Page],
+    pub settings: &'a Settings,
+    pub weather: &'a Weather,
+    pub clocks: &'a Clocks,
+    pub monitor: &'a Monitor,
 }
 
 struct Fonts {
@@ -69,6 +93,10 @@ struct Fonts {
     small_icon: IDWriteTextFormat,
     lyric: IDWriteTextFormat,
     clock: IDWriteTextFormat,
+    large: IDWriteTextFormat,
+    date: IDWriteTextFormat,
+    number: IDWriteTextFormat,
+    emoji: IDWriteTextFormat,
 }
 
 pub struct Surface {
@@ -269,6 +297,10 @@ impl Surface {
                     }
                     (Page::Shelf | Page::Launch, _) => self.tiles(scene, shown)?,
                     (Page::Clipboard, _) => self.clips(scene, shown)?,
+                    (Page::Widgets, _) => self.widgets(scene, shown)?,
+                    (Page::Calendar, _) => self.calendar(shown),
+                    (Page::System, _) => self.system(scene, shown),
+                    (Page::Settings, _) => self.settings(scene, shown)?,
                     (Page::Focus, _) => self.focus(scene, shown),
                     _ if !scene.assistant.ready() => self.key_setup(scene, shown),
                     (Page::Ask, _) => self.ask(scene, shown)?,
@@ -384,11 +416,251 @@ impl Surface {
 
     unsafe fn list_header(&self, title: &str, note: &str, scene: &Scene, shown: f32) {
         unsafe {
+            let place = match scene.page {
+                Page::Clipboard => &layout::CLIP_NOTE,
+                _ => &layout::LIST_NOTE,
+            };
             self.text(title, &self.fonts.title, &layout::LIST_TITLE, shown);
-            self.centered(note, &self.fonts.body, &layout::LIST_NOTE, 0.45 * shown);
+            self.centered(note, &self.fonts.body, place, 0.45 * shown);
             if scene.page != Page::Launch {
                 self.button("Clear all", &layout::CLEAR, scene.hot == Some(Hit::Clear), shown);
             }
+        }
+    }
+
+    unsafe fn widgets(&self, scene: &Scene, shown: f32) -> Result<()> {
+        unsafe {
+            for (slot, card) in scene.settings.cards.iter().enumerate() {
+                let place = &layout::SLOTS[slot];
+                self.rounded(place, 16.0, BOX, shown);
+                match card {
+                    Card::Weather => self.weather(place, scene, shown)?,
+                    Card::Clock => {
+                        for (row, (city, time, note)) in scene.clocks.read().iter().enumerate() {
+                            let line = layout::zone(slot, row);
+                            if scene.hot == Some(Hit::Zone(row)) {
+                                self.rounded(&line, 10.0, [0.17; 3], shown);
+                            }
+                            let spare = if scene.monitor.battery.is_some() { 36.0 } else { 18.0 };
+                            let inside = Rect { x: line.x + 9.0, w: line.w - spare, ..line };
+                            let upper = Rect { y: line.y + 5.0, h: 18.0, ..inside };
+                            let lower = Rect { y: line.y + 22.0, h: 16.0, ..inside };
+                            self.text(city, &self.fonts.time, &upper, shown);
+                            self.text(note, &self.fonts.small, &lower, 0.5 * shown);
+                            let end = DWRITE_TEXT_ALIGNMENT_TRAILING;
+                            self.aligned(time, &self.fonts.number, &inside, shown, end);
+                        }
+                    }
+                    Card::Battery => self.battery(place, scene, shown),
+                }
+                if scene.monitor.battery.is_some() {
+                    let hot = scene.hot == Some(Hit::SwapCard(slot));
+                    let opacity = if hot { 1.0 } else { 0.4 };
+                    let font = &self.fonts.small_icon;
+                    self.icon('\u{E76C}', font, &layout::swap(slot), WHITE, opacity * shown);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    unsafe fn weather(&self, place: &Rect, scene: &Scene, shown: f32) -> Result<()> {
+        unsafe {
+            let row = |y: f32, h: f32| Rect::new(place.x + 14.0, place.y + y, place.w - 28.0, h);
+            let Some(spot) = &scene.settings.spot else {
+                let bright = if scene.hot == Some(Hit::OpenSettings) { 1.0 } else { 0.6 };
+                self.centered("Weather", &self.fonts.title, &row(48.0, 24.0), shown);
+                let note = "Choose a city in Settings";
+                self.centered(note, &self.fonts.body, &row(72.0, 20.0), bright * shown);
+                return Ok(());
+            };
+            let title = Rect { w: place.w - 44.0, ..row(9.0, 18.0) };
+            self.text(spot.name(), &self.fonts.time, &title, 0.7 * shown);
+            let report = match &scene.weather.state {
+                Sky::Ready(report) => report,
+                Sky::Loading => {
+                    self.centered("Loading…", &self.fonts.body, &row(60.0, 24.0), 0.5 * shown);
+                    return Ok(());
+                }
+                Sky::Failed(problem) => {
+                    self.centered(problem, &self.fonts.small, &row(60.0, 24.0), 0.6 * shown);
+                    return Ok(());
+                }
+            };
+            let now = format!("{:.0}°", report.now + 0.0);
+            self.text(&now, &self.fonts.large, &row(32.0, 48.0), shown);
+            let sky = self.paragraph(report.picture, &self.fonts.emoji, 60.0, 48.0, false)?;
+            self.brush.SetColor(&color(WHITE, shown));
+            self.put(&sky, place.x + place.w - 66.0, place.y + 32.0);
+            self.text(&report.sky, &self.fonts.time, &row(82.0, 20.0), shown);
+            let range = format!(
+                "High {:.0}°, low {:.0}°, wind {:.0} m/s",
+                report.high + 0.0,
+                report.low + 0.0,
+                report.wind
+            );
+            self.text(&range, &self.fonts.small, &row(102.0, 16.0), 0.6 * shown);
+            self.text("MET Norway", &self.fonts.small, &row(121.0, 16.0), 0.3 * shown);
+            Ok(())
+        }
+    }
+
+    unsafe fn battery(&self, place: &Rect, scene: &Scene, shown: f32) {
+        unsafe {
+            let row = |y: f32, h: f32| Rect::new(place.x + 14.0, place.y + y, place.w - 28.0, h);
+            self.text("Battery", &self.fonts.time, &row(9.0, 18.0), 0.7 * shown);
+            let Some(battery) = &scene.monitor.battery else {
+                self.centered("No battery", &self.fonts.body, &row(60.0, 24.0), 0.5 * shown);
+                return;
+            };
+            let level = format!("{}%", battery.percent);
+            self.text(&level, &self.fonts.large, &row(32.0, 48.0), shown);
+            self.slider(&row(90.0, 5.0), battery.percent as f32 / 100.0, false, shown);
+            self.text(&battery.note(), &self.fonts.small, &row(102.0, 16.0), 0.6 * shown);
+        }
+    }
+
+    unsafe fn calendar(&self, shown: f32) {
+        unsafe {
+            let today = GetLocalTime();
+            let name = MONTHS[(today.wMonth as usize + 11) % 12];
+            let area = layout::TODAY;
+            let row = |y: f32, h: f32| Rect { y: area.y + y, h, ..area };
+            let weekday = DAYS[today.wDayOfWeek as usize % 7];
+            self.centered(weekday, &self.fonts.time, &row(0.0, 20.0), 0.6 * shown);
+            self.centered(&today.wDay.to_string(), &self.fonts.date, &row(18.0, 76.0), shown);
+            let title = format!("{name} {}", today.wYear);
+            self.centered(&title, &self.fonts.title, &row(96.0, 22.0), shown);
+
+            let first = first_day_of_week();
+            let (lead, days) = month(today.wYear as i64, today.wMonth as i64, first);
+            for column in 0..7 {
+                let day = DAYS[(first as usize + column + 1) % 7];
+                let place = layout::weekday(column);
+                self.centered(&day[..2], &self.fonts.small, &place, 0.4 * shown);
+            }
+            for day in 1..=days {
+                let place = layout::day(lead + day - 1);
+                let text = day.to_string();
+                if day == today.wDay as usize {
+                    let side = place.h;
+                    let left = place.x + (place.w - side) / 2.0;
+                    self.pill(&Rect::new(left, place.y, side, side), WHITE, shown);
+                    self.tinted(&text, &place, BLACK, shown);
+                } else {
+                    self.centered(&text, &self.fonts.body, &place, 0.85 * shown);
+                }
+            }
+        }
+    }
+
+    unsafe fn tinted(&self, text: &str, place: &Rect, tint: [f32; 3], opacity: f32) {
+        unsafe {
+            let _ = self.fonts.body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            self.brush.SetColor(&color(tint, opacity));
+            self.draw(text, &self.fonts.body, place);
+        }
+    }
+
+    unsafe fn system(&self, scene: &Scene, shown: f32) {
+        unsafe {
+            let monitor = scene.monitor;
+            let load = monitor.load.map_or("…".into(), |load| format!("{:.0}%", load * 100.0));
+            self.gauge(&layout::gauge(0, 0, false), "Processor", &load, monitor.load, shown);
+            let (used, total) = (monitor.memory.0 as f64 / GIB, monitor.memory.1 as f64 / GIB);
+            let (memory, part) = match monitor.memory.1 {
+                0 => ("…".into(), None),
+                _ => (format!("{used:.1} of {total:.0} GB"), Some((used / total) as f32)),
+            };
+            self.gauge(&layout::gauge(0, 1, false), "Memory", &memory, part, shown);
+
+            let place = layout::gauge(1, 0, monitor.battery.is_none());
+            self.gauge(&place, "Network", "", None, shown);
+            let half = (place.w - 28.0) / 2.0;
+            let rates = monitor.traffic.map(|(down, up)| [rate_text(down), rate_text(up)]);
+            let rates = rates.unwrap_or_else(|| ["…".into(), "…".into()]);
+            for (index, (glyph, rate)) in ['\u{E74B}', '\u{E74A}'].iter().zip(&rates).enumerate() {
+                let x = place.x + 14.0 + half * index as f32;
+                let icon = Rect::new(x, place.y + 40.0, 12.0, 18.0);
+                self.icon(*glyph, &self.fonts.small_icon, &icon, WHITE, 0.6 * shown);
+                let text = Rect::new(x + 17.0, place.y + 40.0, half - 17.0, 18.0);
+                self.text(rate, &self.fonts.time, &text, shown);
+            }
+            if let Some(battery) = &monitor.battery {
+                let level = format!("{}%", battery.percent);
+                let part = Some(battery.percent as f32 / 100.0);
+                self.gauge(&layout::gauge(1, 1, false), &battery.note(), &level, part, shown);
+            }
+        }
+    }
+
+    unsafe fn gauge(&self, place: &Rect, title: &str, value: &str, part: Option<f32>, shown: f32) {
+        unsafe {
+            self.rounded(place, 14.0, BOX, shown);
+            let line = Rect::new(place.x + 14.0, place.y + 12.0, place.w - 28.0, 20.0);
+            self.text(title, &self.fonts.body, &line, 0.6 * shown);
+            let end = DWRITE_TEXT_ALIGNMENT_TRAILING;
+            self.aligned(value, &self.fonts.title, &line, shown, end);
+            if let Some(part) = part {
+                let bar = Rect { y: place.y + 46.0, h: 5.0, ..line };
+                self.slider(&bar, part, false, shown);
+            }
+        }
+    }
+
+    unsafe fn settings(&self, scene: &Scene, shown: f32) -> Result<()> {
+        unsafe {
+            let hot = |hit| scene.hot == Some(hit);
+            self.text("Weather", &self.fonts.title, &layout::WEATHER_TITLE, shown);
+            let spot = match &scene.settings.spot {
+                Some(spot) => format!("Showing {}", spot.name()),
+                None => "No city chosen yet".into(),
+            };
+            self.text(&spot, &self.fonts.body, &layout::SPOT, 0.5 * shown);
+            self.pill(&layout::CITY_BOX, [0.13; 3], shown);
+            let hint = "City, then Enter";
+            self.field(&scene.weather.query, Page::Settings, hint, scene, shown)?;
+            match &scene.weather.found {
+                Found::Nothing => {}
+                Found::Note(note) => {
+                    self.text(note, &self.fonts.body, &layout::CITY_NOTE, 0.6 * shown);
+                }
+                Found::Cities(cities) => {
+                    for (row, city) in cities.iter().enumerate() {
+                        let place = layout::found(row);
+                        if hot(Hit::Found(row)) {
+                            self.rounded(&place, 7.0, [0.2; 3], shown);
+                        }
+                        let text = match city.region.as_str() {
+                            "" => city.name.clone(),
+                            region => format!("{}, {region}", city.name),
+                        };
+                        let inside = Rect { x: place.x + 8.0, w: place.w - 16.0, ..place };
+                        self.text(&text, &self.fonts.body, &inside, 0.9 * shown);
+                    }
+                }
+            }
+            let here = scene.settings.spot == Some(Spot::Here);
+            let lit = hot(Hit::MyLocation) || here;
+            self.button("My location", &layout::MY_LOCATION, lit, shown);
+            self.text("Cities: GeoNames", &self.fonts.small, &layout::CREDIT, 0.3 * shown);
+
+            self.text("Pages", &self.fonts.title, &layout::PAGES_TITLE, shown);
+            let note = "Click hides, drag moves";
+            let end = DWRITE_TEXT_ALIGNMENT_TRAILING;
+            self.aligned(note, &self.fonts.small, &layout::PAGES_NOTE, 0.45 * shown, end);
+            for (index, (page, visible)) in scene.settings.pages.iter().enumerate() {
+                let place = layout::chip(index);
+                let tint = match (hot(Hit::Chip(index)), visible) {
+                    (true, _) => [0.32; 3],
+                    (_, true) => [0.19; 3],
+                    _ => [0.07; 3],
+                };
+                self.pill(&place, tint, shown);
+                let opacity = if *visible { shown } else { 0.35 * shown };
+                self.centered(page.name(), &self.fonts.small, &place, opacity);
+            }
+            Ok(())
         }
     }
 
@@ -443,8 +715,10 @@ impl Surface {
     unsafe fn clips(&self, scene: &Scene, shown: f32) -> Result<()> {
         unsafe {
             let clips = &scene.history.clips;
+            let hot = scene.hot == Some(Hit::Scan);
+            self.button("Scan text", &layout::SCAN, hot, shown);
             if clips.is_empty() {
-                let note = "Texts and images you copy will show up here";
+                let note = "Copied texts and images show up here. Scan text reads the screen.";
                 self.centered("Clipboard", &self.fonts.title, &layout::EMPTY_TITLE, shown);
                 self.centered(note, &self.fonts.body, &layout::EMPTY_NOTE, 0.5 * shown);
                 return Ok(());
@@ -495,11 +769,11 @@ impl Surface {
     }
 
     unsafe fn dots(&self, scene: &Scene, shown: f32) {
-        for (index, page) in Page::ALL.into_iter().enumerate() {
-            let cell = layout::dot(scene.page, index);
-            let width = if page == scene.page { 12.0 } else { 4.0 };
+        for (index, page) in scene.pages.iter().enumerate() {
+            let cell = layout::dot(scene.page, scene.pages.len(), index);
+            let width = if *page == scene.page { 12.0 } else { 4.0 };
             let place = Rect::new(cell.x + (cell.w - width) / 2.0, cell.y + 4.0, width, 4.0);
-            let bright = page == scene.page || scene.hot == Some(Hit::Page(index));
+            let bright = *page == scene.page || scene.hot == Some(Hit::Page(index));
             unsafe { self.pill(&place, WHITE, if bright { 1.0 } else { 0.35 } * shown) };
         }
     }
@@ -881,9 +1155,9 @@ impl Surface {
             let time = GetLocalTime();
             let date = format!(
                 "{} {} {} {}  ",
-                DAYS[time.wDayOfWeek as usize % 7],
+                &DAYS[time.wDayOfWeek as usize % 7][..3],
                 time.wDay,
-                MONTHS[(time.wMonth as usize + 11) % 12],
+                &MONTHS[(time.wMonth as usize + 11) % 12][..3],
                 time.wYear
             );
             let text = format!("{date}{:02}:{:02}", time.wHour, time.wMinute);
@@ -1062,6 +1336,7 @@ impl Fonts {
             let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let text = installed(&factory, &["Segoe UI Variable Display", "Segoe UI"])?;
             let icons = installed(&factory, &["Segoe Fluent Icons", "Segoe MDL2 Assets"])?;
+            let emoji = HSTRING::from("Segoe UI Emoji");
             let make = |family: &HSTRING, weight, size, alignment| -> Result<IDWriteTextFormat> {
                 let format = factory.CreateTextFormat(
                     family,
@@ -1093,6 +1368,10 @@ impl Fonts {
                 small_icon: make(&icons, DWRITE_FONT_WEIGHT_NORMAL, 9.0, middle)?,
                 lyric: make(&text, DWRITE_FONT_WEIGHT_BOLD, 14.0, left)?,
                 clock: make(&text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 38.0, middle)?,
+                large: make(&text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 38.0, left)?,
+                date: make(&text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 60.0, middle)?,
+                number: make(&text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 20.0, left)?,
+                emoji: make(&emoji, DWRITE_FONT_WEIGHT_NORMAL, 34.0, left)?,
                 factory,
             })
         }

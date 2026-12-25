@@ -63,3 +63,19 @@ Same method, with the shelf, clipboard and quick launch pages.
 Dragging was tested on the real window with File Explorer in both directions. The originals stayed in place. Memory with many copied images is not measured, their limit is 32 MB.
 
 The clipboard test moves its process to a separate window station, so it never touches the real clipboard. Run it alone with `cargo test -- --ignored private_clipboard`.
+
+## All pages
+
+Same method, with the widgets, calendar, system and settings pages, weather and text recognition.
+
+| | Result |
+|---|---|
+| Memory collapsed | 6.1 to 8.9 MB |
+| Memory expanded | 8.2 MB |
+| Memory after visiting every new page | 10.9 MB open, 10.5 MB collapsed |
+| Delay, median and worst | 72 to 74 ms, 95 ms |
+| Closing | done after 195 to 206 ms |
+| CPU on the System page and collapsed | 0.00% |
+| Text recognition of two lines | 0.1 s |
+
+Weather and the city search were tested with the real services and with London. "My location" is not tested. The battery views were drawn with made-up values, because the target PC has no battery.

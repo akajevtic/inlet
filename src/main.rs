@@ -2,6 +2,7 @@
 
 mod assistant;
 mod clipboard;
+mod clock;
 mod drag;
 mod editor;
 mod files;
@@ -15,11 +16,18 @@ mod media;
 mod motion;
 mod picture;
 mod render;
+mod screen;
+mod settings;
+mod startup;
+mod store;
+mod system;
 mod timer;
 mod tray;
 mod vault;
+mod weather;
 
 use std::cell::RefCell;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
@@ -43,6 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Result, w};
 
 use assistant::{Assistant, Key, WM_ASSISTANT, split_translation};
+use clock::{Clocks, ZONES};
 use editor::{Editor, Move};
 use files::{Files, Look, WM_FILES};
 use history::{History, WM_CLIPBOARD};
@@ -52,7 +61,11 @@ use lyrics::{Lyrics, WM_LYRICS};
 use media::{Command, Media, Snapshot, WM_MEDIA};
 use motion::Spring;
 use render::{Scene, Surface};
+use screen::WM_SCREEN;
+use settings::{Card, Settings, Spot};
+use system::Monitor;
 use timer::Timer;
+use weather::{Found, WM_WEATHER, Weather};
 
 const POLL: usize = 1;
 const REDRAW: usize = 2;
@@ -66,6 +79,7 @@ const BLINK_MS: u128 = 530;
 const PAGE_TURN_MS: u128 = 220;
 const WHEEL_STEP: f32 = 36.0;
 const LONGEST_GLIDE: f32 = 4.0;
+const NOTICE_MS: u128 = 2200;
 const CATCH_MS: u128 = 120;
 const KEY_PAGE: windows::core::PCWSTR = w!("https://aistudio.google.com/apikey");
 
@@ -111,8 +125,22 @@ pub fn files_dropped(at: POINT, paths: &[String]) {
     with_app(|app| app.take_files(at, paths));
 }
 
+pub fn area_chosen(area: Option<RECT>) {
+    with_app(|app| app.scan(area));
+}
+
 struct App {
     hwnd: HWND,
+    settings: Settings,
+    pages: Vec<Page>,
+    weather: Weather,
+    clocks: Clocks,
+    monitor: Monitor,
+    rearranged: bool,
+    choosing: bool,
+    scans: Sender<Result<String>>,
+    scanned: Receiver<Result<String>>,
+    notice: Option<(&'static str, Instant)>,
     files: Files,
     history: History,
     scroll: f32,
@@ -171,8 +199,20 @@ impl App {
         height.finish();
         let preview =
             [layout::PREVIEW.0, layout::PREVIEW.1].map(|side| (side * scale).ceil() as u32);
+        let settings = Settings::load();
+        let (scans, scanned) = channel();
         Ok(Self {
             hwnd,
+            pages: settings.visible(),
+            settings,
+            weather: Weather::new(hwnd),
+            clocks: Clocks::default(),
+            monitor: Monitor::default(),
+            rearranged: false,
+            choosing: false,
+            scans,
+            scanned,
+            notice: None,
             files: Files::new(hwnd),
             history: History::new(hwnd, preview.into()),
             scroll: 0.0,
@@ -262,8 +302,96 @@ impl App {
             Page::Focus => self.timer.is_counting(),
             _ => self.assistant.ready(),
         };
+        let widget = || self.widget(x, y);
         let item = || self.page.grid()?.index(self.scroll, x, y).map(Hit::Item);
-        layout::hit(self.page, ready, x, y).or_else(item).filter(|hit| self.allowed(*hit))
+        layout::hit(self.page, ready, self.pages.len(), x, y)
+            .or_else(item)
+            .or_else(widget)
+            .filter(|hit| self.allowed(*hit))
+    }
+
+    fn widget(&self, x: f32, y: f32) -> Option<Hit> {
+        if self.page != Page::Widgets {
+            return None;
+        }
+        let slot = layout::SLOTS.iter().position(|slot| slot.contains(x, y))?;
+        if self.monitor.battery.is_some() && layout::swap(slot).contains(x, y) {
+            return Some(Hit::SwapCard(slot));
+        }
+        match self.settings.cards[slot] {
+            Card::Clock => {
+                (0..3).find(|row| layout::zone(slot, *row).contains(x, y)).map(Hit::Zone)
+            }
+            Card::Weather if self.settings.spot.is_none() => Some(Hit::OpenSettings),
+            _ => None,
+        }
+    }
+
+    fn settings_changed(&mut self) {
+        self.settings.save();
+        self.pages = self.settings.visible();
+        self.follow_widgets();
+        self.dirty = true;
+    }
+
+    fn follow_widgets(&mut self) {
+        if !self.is_open() || self.page != Page::Widgets {
+            return;
+        }
+        self.clocks.follow(&self.settings.zones);
+        if self.settings.cards.contains(&Card::Weather)
+            && let Some(spot) = &self.settings.spot
+        {
+            self.weather.follow(spot);
+        }
+    }
+
+    fn choose_spot(&mut self, spot: Spot) {
+        self.settings.spot = Some(spot);
+        self.weather.forget_search();
+        self.stop_typing();
+        self.settings_changed();
+    }
+
+    fn rearrange(&mut self, at: POINT) {
+        let (x, y) = self.local(at);
+        let Some(from) = self.lifted.map(|(index, _)| index) else { return };
+        let to = (0..self.settings.pages.len()).find(|index| layout::chip(*index).contains(x, y));
+        if let Some(to) = to.filter(|to| *to != from) {
+            self.settings.move_page(from, to);
+            self.lifted = Some((to, at));
+            self.rearranged = true;
+            self.hot = Some(Hit::Chip(to));
+            self.dirty = true;
+        }
+    }
+
+    fn choose_area(&mut self) {
+        self.hover.dismiss();
+        self.set_open(false);
+        self.choosing = screen::choose_area().is_ok();
+    }
+
+    fn scan(&mut self, area: Option<RECT>) {
+        self.choosing = false;
+        if let Some(area) = area {
+            let scans = self.scans.clone();
+            screen::read(self.hwnd, area, move |text| {
+                let _ = scans.send(text);
+            });
+        }
+    }
+
+    fn receive_scan(&mut self) {
+        while let Ok(result) = self.scanned.try_recv() {
+            let text = match result {
+                Err(_) => "Could not read",
+                Ok(text) if text.trim().is_empty() => "No text found",
+                Ok(text) if clipboard::write(self.hwnd, &text).is_ok() => "Text copied",
+                Ok(_) => "Could not copy",
+            };
+            self.notice = Some((text, Instant::now()));
+        }
     }
 
     fn allowed(&self, hit: Hit) -> bool {
@@ -275,6 +403,9 @@ impl App {
             Hit::Toggle | Hit::Volume(_) => track.is_some(),
             Hit::Item(index) => index < self.item_count(),
             Hit::Clear => self.item_count() > 0,
+            Hit::Found(row) => {
+                matches!(&self.weather.found, Found::Cities(cities) if row < cities.len())
+            }
             _ => true,
         }
     }
@@ -338,12 +469,20 @@ impl App {
         Some(item.path.clone())
     }
 
+    fn change_zone(&mut self, row: usize, step: usize) {
+        self.settings.zones[row] = (self.settings.zones[row] + step) % ZONES.len();
+        self.settings_changed();
+    }
+
     fn put_down(&mut self) {
         self.carrying_out = false;
         self.dirty = true;
     }
 
     fn remove(&mut self, at: POINT) {
+        if let Some(Hit::Zone(row)) = self.hit(at).filter(|_| self.is_open()) {
+            return self.change_zone(row, ZONES.len() - 1);
+        }
         if let Some(Hit::Item(index)) = self.hit(at).filter(|_| self.is_open())
             && matches!(self.page, Page::Shelf | Page::Launch)
         {
@@ -384,6 +523,8 @@ impl App {
         if page.field().is_none() {
             self.stop_typing();
         }
+        self.monitor.rest();
+        self.follow_widgets();
         self.scroll = 0.0;
         self.history.copied = false;
         self.list_changed();
@@ -430,7 +571,9 @@ impl App {
                 self.turn_to(Page::Focus);
             }
         }
-        let label = self.timer.label(now);
+        self.notice = self.notice.filter(|(_, since)| since.elapsed().as_millis() < NOTICE_MS);
+        let notice = self.notice.map(|(text, _)| text.to_string());
+        let label = notice.or_else(|| self.timer.label(now));
         if label != self.timer_label {
             self.timer_label = label;
             self.dirty = true;
@@ -461,6 +604,7 @@ impl App {
         match self.page {
             Page::Ask => Some(&mut self.assistant.question),
             Page::Translate => Some(&mut self.assistant.source),
+            Page::Settings => Some(&mut self.weather.query),
             _ => None,
         }
     }
@@ -469,6 +613,7 @@ impl App {
         match self.page {
             Page::Ask => self.assistant.ask(),
             Page::Translate => self.assistant.translate(),
+            Page::Settings => self.weather.search(),
             _ => {}
         }
         self.dirty = true;
@@ -501,7 +646,7 @@ impl App {
                 self.set_open(false);
                 return;
             }
-            VK_RETURN if !shift || self.page == Page::Ask => return self.submit(),
+            VK_RETURN if !shift || self.page != Page::Translate => return self.submit(),
             _ => {}
         }
         let Some(editor) = self.editor() else { return };
@@ -564,9 +709,9 @@ impl App {
             return;
         }
         self.last_turn = Instant::now();
-        let index = Page::ALL.iter().position(|page| *page == self.page).unwrap_or(0);
+        let index = self.pages.iter().position(|page| *page == self.page).unwrap_or(0);
         let next = if up { index.checked_sub(1) } else { Some(index + 1) };
-        if let Some(page) = next.and_then(|next| Page::ALL.get(next)) {
+        if let Some(page) = next.and_then(|next| self.pages.get(next)) {
             self.turn_to(*page);
         }
     }
@@ -591,10 +736,11 @@ impl App {
             self.typing = false;
             self.dirty = true;
         }
-        self.watch_for_files(self.covers(at));
+        let inside = self.covers(at) && !self.choosing;
+        self.watch_for_files(inside);
         let held = self.drag.is_some() || self.selecting || self.typing || self.lifted.is_some();
         let pressed = held || (!self.is_open() && button_down());
-        if let Some(open) = self.hover.update(now_ms, self.covers(at), (at.x, at.y), pressed) {
+        if let Some(open) = self.hover.update(now_ms, inside, (at.x, at.y), pressed) {
             self.set_open(open);
         }
         if self.is_open() {
@@ -613,6 +759,12 @@ impl App {
         }
 
         self.glide();
+        if self.is_open()
+            && matches!(self.page, Page::System | Page::Widgets)
+            && self.monitor.measure()
+        {
+            self.dirty = true;
+        }
         let seconds =
             if self.animating { self.last_frame.elapsed().as_secs_f32() } else { 1.0 / 120.0 };
         self.last_frame = Instant::now();
@@ -661,6 +813,11 @@ impl App {
             history: &self.history,
             scroll: self.scroll,
             dropping: self.dropping,
+            pages: &self.pages,
+            settings: &self.settings,
+            weather: &self.weather,
+            clocks: &self.clocks,
+            monitor: &self.monitor,
         };
         if self.surface.present(self.hwnd, self.center, self.top, &scene).is_err()
             && let Ok(surface) = Surface::new(self.scale)
@@ -733,7 +890,9 @@ impl App {
         self.selecting = false;
         if open {
             self.media.send(Command::ReadVolume);
-            self.turn_to(if finished { Page::Focus } else { self.page });
+            let known = self.pages.contains(&self.page);
+            let page = if known { self.page } else { self.pages[0] };
+            self.turn_to(if finished { Page::Focus } else { page });
         }
         self.lifted = None;
         self.dropping = None;
@@ -783,7 +942,7 @@ impl App {
                     SetCapture(self.hwnd);
                 }
             }
-            Hit::Page(index) => self.turn_to(Page::ALL[index]),
+            Hit::Page(index) => self.turn_to(self.pages[index]),
             Hit::Field => {
                 self.start_typing();
                 self.selecting = true;
@@ -822,7 +981,23 @@ impl App {
                 self.history.copy(index);
                 self.scroll = 0.0;
             }
-            Hit::Item(index) => {
+            Hit::Scan => self.choose_area(),
+            Hit::SwapCard(slot) => {
+                self.settings.swap_card(slot);
+                self.settings_changed();
+            }
+            Hit::Zone(row) => self.change_zone(row, 1),
+            Hit::OpenSettings => self.turn_to(Page::Settings),
+            Hit::MyLocation => self.choose_spot(Spot::Here),
+            Hit::Found(row) => {
+                if let Found::Cities(cities) = &self.weather.found {
+                    let city = cities[row].clone();
+                    let (latitude, longitude) = (city.latitude, city.longitude);
+                    self.choose_spot(Spot::City { name: city.name, latitude, longitude });
+                }
+            }
+            Hit::Item(index) | Hit::Chip(index) => {
+                self.rearranged = false;
                 self.lifted = Some((index, at));
                 unsafe {
                     SetCapture(self.hwnd);
@@ -846,6 +1021,7 @@ impl App {
         let editor = match self.page {
             Page::Ask => &mut self.assistant.question,
             Page::Translate => &mut self.assistant.source,
+            Page::Settings => &mut self.weather.query,
             _ => return,
         };
         let index = self.surface.index_at(editor, self.page, x, y);
@@ -856,6 +1032,9 @@ impl App {
     fn slide(&mut self, at: POINT) {
         if self.selecting {
             return self.point_caret(at, true);
+        }
+        if self.page == Page::Settings {
+            return self.rearrange(at);
         }
         let (x, _) = self.local(at);
         match &mut self.drag {
@@ -875,7 +1054,15 @@ impl App {
 
     fn release(&mut self, at: POINT) {
         self.selecting = false;
-        if let Some((index, _)) = self.lifted.take()
+        let lifted = self.lifted.take().map(|(index, _)| index);
+        if let Some(index) = lifted.filter(|_| self.page == Page::Settings) {
+            if self.rearranged {
+                self.settings_changed();
+            } else if self.hit(at) == Some(Hit::Chip(index)) {
+                self.settings.pages[index].1 ^= true;
+                self.settings_changed();
+            }
+        } else if let Some(index) = lifted
             && self.hit(at) == Some(Hit::Item(index))
         {
             files::open(self.files.list(self.page)[index].path.clone());
@@ -1034,6 +1221,15 @@ extern "system" fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPAR
                 app.list_changed();
             });
         }
+        WM_WEATHER => {
+            with_app(|app| {
+                app.weather.receive();
+                app.dirty = true;
+            });
+        }
+        WM_SCREEN => {
+            with_app(App::receive_scan);
+        }
         WM_FILES => {
             with_app(|app| {
                 app.files.receive();
@@ -1102,6 +1298,8 @@ fn main() -> Result<()> {
         let app = App::new(hwnd)?;
         APP.with(|slot| *slot.borrow_mut() = Some(app));
         let _ = drag::accept(hwnd);
+        #[cfg(not(debug_assertions))]
+        startup::follow_moved_program();
         let _tray = tray::Tray::new()?;
 
         let mut message = MSG::default();

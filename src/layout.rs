@@ -1,3 +1,5 @@
+use crate::weather::MOST_CITIES;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -55,6 +57,13 @@ pub enum Hit {
     CancelTimer,
     Item(usize),
     Clear,
+    Scan,
+    SwapCard(usize),
+    Zone(usize),
+    OpenSettings,
+    MyLocation,
+    Found(usize),
+    Chip(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -67,10 +76,14 @@ pub enum Page {
     Shelf,
     Clipboard,
     Launch,
+    Widgets,
+    Calendar,
+    System,
+    Settings,
 }
 
 impl Page {
-    pub const ALL: [Page; 8] = [
+    pub const ALL: [Page; 12] = [
         Page::Music,
         Page::Lyrics,
         Page::Ask,
@@ -79,7 +92,28 @@ impl Page {
         Page::Shelf,
         Page::Clipboard,
         Page::Launch,
+        Page::Widgets,
+        Page::Calendar,
+        Page::System,
+        Page::Settings,
     ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Page::Music => "Music",
+            Page::Lyrics => "Lyrics",
+            Page::Ask => "Ask",
+            Page::Translate => "Translate",
+            Page::Focus => "Focus",
+            Page::Shelf => "Shelf",
+            Page::Clipboard => "Clipboard",
+            Page::Launch => "Quick launch",
+            Page::Widgets => "Widgets",
+            Page::Calendar => "Calendar",
+            Page::System => "System",
+            Page::Settings => "Settings",
+        }
+    }
 
     pub fn size(self) -> (f32, f32) {
         match self {
@@ -102,6 +136,7 @@ impl Page {
         match self {
             Page::Ask => Some(ASK_INPUT),
             Page::Translate => Some(SOURCE_TEXT),
+            Page::Settings => Some(CITY_TEXT),
             _ => None,
         }
     }
@@ -163,14 +198,63 @@ pub const EMPTY_NOTE: Rect = Rect::new(20.0, 91.0, 416.0, 20.0);
 pub const CLEAR: Rect = Rect::new(364.0, 13.0, 64.0, 22.0);
 pub const ICON: f32 = 32.0;
 pub const PREVIEW: (f32, f32) = (116.0, 42.0);
-pub const DROP_ZONES: [(Rect, Page); 2] = [
-    (Rect::new(20.0, 18.0, 202.0, 146.0), Page::Shelf),
-    (Rect::new(234.0, 18.0, 202.0, 146.0), Page::Launch),
-];
+pub const SCAN: Rect = Rect::new(284.0, 13.0, 74.0, 22.0);
+pub const CLIP_NOTE: Rect = Rect::new(112.0, 14.0, 164.0, 22.0);
+pub const SLOTS: [Rect; 2] =
+    [Rect::new(20.0, 18.0, 202.0, 146.0), Rect::new(234.0, 18.0, 202.0, 146.0)];
+pub const DROP_ZONES: [(Rect, Page); 2] = [(SLOTS[0], Page::Shelf), (SLOTS[1], Page::Launch)];
+
+pub const WEATHER_TITLE: Rect = Rect::new(22.0, 13.0, 100.0, 22.0);
+pub const CITY_BOX: Rect = Rect::new(20.0, 60.0, 196.0, 26.0);
+pub const CITY_TEXT: Rect = Rect::new(31.0, 61.0, 174.0, 24.0);
+pub const CITY_NOTE: Rect = Rect::new(22.0, 90.0, 194.0, 20.0);
+pub const MY_LOCATION: Rect = Rect::new(20.0, 154.0, 92.0, 22.0);
+pub const CREDIT: Rect = Rect::new(120.0, 155.0, 100.0, 20.0);
+pub const SPOT: Rect = Rect::new(22.0, 36.0, 194.0, 20.0);
+pub const PAGES_TITLE: Rect = Rect::new(238.0, 13.0, 60.0, 22.0);
+pub const PAGES_NOTE: Rect = Rect::new(290.0, 14.0, 146.0, 22.0);
+
+pub const TODAY: Rect = Rect::new(20.0, 30.0, 160.0, 118.0);
+const MONTH: Rect = Rect::new(198.0, 38.0, 238.0, 132.0);
+
+pub fn swap(slot: usize) -> Rect {
+    let place = SLOTS[slot];
+    Rect::new(place.x + place.w - 28.0, place.y + 6.0, 22.0, 22.0)
+}
+
+pub fn zone(slot: usize, row: usize) -> Rect {
+    let place = SLOTS[slot];
+    Rect::new(place.x + 6.0, place.y + 7.0 + 44.0 * row as f32, place.w - 12.0, 44.0)
+}
+
+pub fn found(row: usize) -> Rect {
+    Rect::new(CITY_BOX.x, 90.0 + 20.0 * row as f32, CITY_BOX.w, 20.0)
+}
+
+pub fn chip(index: usize) -> Rect {
+    Rect::new(236.0 + 101.0 * (index % 2) as f32, 40.0 + 21.5 * (index / 2) as f32, 99.0, 19.0)
+}
+
+pub fn day(cell: usize) -> Rect {
+    let (w, h) = (MONTH.w / 7.0, MONTH.h / 6.0);
+    Rect::new(MONTH.x + w * (cell % 7) as f32, MONTH.y + h * (cell / 7) as f32, w, h)
+}
+
+pub fn weekday(column: usize) -> Rect {
+    Rect { y: MONTH.y - 22.0, h: 20.0, ..day(column) }
+}
+
+pub fn gauge(row: usize, column: usize, wide: bool) -> Rect {
+    let place = SLOTS[column];
+    let w = if wide { SLOTS[1].x + SLOTS[1].w - place.x } else { place.w };
+    Rect::new(place.x, place.y + 76.0 * row as f32, w, 70.0)
+}
 
 pub fn drop_zone(x: f32) -> Page {
     if x < WIDEST.0 / 2.0 { Page::Shelf } else { Page::Launch }
 }
+
+const MOVABLE: usize = Page::ALL.len() - 1;
 
 pub const WIDEST: (f32, f32) = (456.0, 200.0);
 pub const GAP: f32 = 8.0;
@@ -251,9 +335,9 @@ pub const PASTE_KEY: Rect = Rect::new(130.0, 118.0, 92.0, 28.0);
 pub const GET_KEY: Rect = Rect::new(234.0, 118.0, 92.0, 28.0);
 const DOT_CELL: f32 = 14.0;
 
-pub fn dot(page: Page, index: usize) -> Rect {
+pub fn dot(page: Page, count: usize, index: usize) -> Rect {
     let (width, height) = page.size();
-    let left = (width - DOT_CELL * Page::ALL.len() as f32) / 2.0;
+    let left = (width - DOT_CELL * count as f32) / 2.0;
     Rect::new(left + DOT_CELL * index as f32, height - 14.0, DOT_CELL, 12.0)
 }
 
@@ -261,8 +345,8 @@ pub fn along(track: &Rect, x: f32) -> f32 {
     ((x - track.x) / track.w).clamp(0.0, 1.0)
 }
 
-pub fn hit(page: Page, ready: bool, x: f32, y: f32) -> Option<Hit> {
-    if let Some(index) = (0..Page::ALL.len()).find(|index| dot(page, *index).contains(x, y)) {
+pub fn hit(page: Page, ready: bool, dots: usize, x: f32, y: f32) -> Option<Hit> {
+    if let Some(index) = (0..dots).find(|index| dot(page, dots, *index).contains(x, y)) {
         return Some(Hit::Page(index));
     }
     if let Some(player) = page.player() {
@@ -284,9 +368,17 @@ pub fn hit(page: Page, ready: bool, x: f32, y: f32) -> Option<Hit> {
         let preset = PRESETS.iter().find(|(place, _)| place.contains(x, y));
         return preset.map(|(_, minutes)| Hit::Start(*minutes));
     }
+    if page == Page::Settings {
+        let row = (0..MOST_CITIES).find(|row| found(*row).contains(x, y)).map(Hit::Found);
+        let index = || (0..MOVABLE).find(|index| chip(*index).contains(x, y)).map(Hit::Chip);
+        let field = CITY_BOX.contains(x, y).then_some(Hit::Field);
+        let here = MY_LOCATION.contains(x, y).then_some(Hit::MyLocation);
+        return row.or_else(index).or(field).or(here);
+    }
     let buttons: &[(Rect, Hit)] = match page {
-        Page::Shelf | Page::Clipboard => &[(CLEAR, Hit::Clear)],
-        Page::Launch => &[],
+        Page::Shelf => &[(CLEAR, Hit::Clear)],
+        Page::Clipboard => &[(CLEAR, Hit::Clear), (SCAN, Hit::Scan)],
+        Page::Launch | Page::Widgets | Page::Calendar | Page::System | Page::Settings => &[],
         Page::Focus => &[(PAUSE_TIMER, Hit::PauseTimer), (CANCEL_TIMER, Hit::CancelTimer)],
         _ if !ready => &[(PASTE_KEY, Hit::PasteKey), (GET_KEY, Hit::GetKey)],
         Page::Ask => &[
@@ -321,7 +413,7 @@ mod tests {
     use super::*;
 
     fn on(page: Page, rect: Rect) -> Option<Hit> {
-        hit(page, true, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+        hit(page, true, 12, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
     }
 
     fn center(rect: Rect) -> Option<Hit> {
@@ -339,15 +431,15 @@ mod tests {
 
     #[test]
     fn empty_area_hits_nothing() {
-        assert_eq!(hit(Page::Music, true, 100.0, 150.0), None);
-        assert_eq!(hit(Page::Music, true, 5.0, 5.0), None);
+        assert_eq!(hit(Page::Music, true, 12, 100.0, 150.0), None);
+        assert_eq!(hit(Page::Music, true, 12, 5.0, 5.0), None);
     }
 
     #[test]
     fn sliders_clamp_at_their_ends() {
-        assert_eq!(hit(Page::Music, true, VOLUME.x - 5.0, VOLUME.y), Some(Hit::Volume(0.0)));
+        assert_eq!(hit(Page::Music, true, 12, VOLUME.x - 5.0, VOLUME.y), Some(Hit::Volume(0.0)));
         assert_eq!(
-            hit(Page::Music, true, VOLUME.x + VOLUME.w + 5.0, VOLUME.y),
+            hit(Page::Music, true, 12, VOLUME.x + VOLUME.w + 5.0, VOLUME.y),
             Some(Hit::Volume(1.0))
         );
     }
@@ -360,7 +452,7 @@ mod tests {
         assert_eq!(on(Page::Translate, NEXT_LANGUAGE), Some(Hit::NextLanguage));
         for page in Page::ALL {
             for index in 0..Page::ALL.len() {
-                assert_eq!(on(page, dot(page, index)), Some(Hit::Page(index)));
+                assert_eq!(on(page, dot(page, 12, index)), Some(Hit::Page(index)));
             }
         }
     }
@@ -374,7 +466,7 @@ mod tests {
 
     #[test]
     fn focus_buttons_depend_on_the_timer() {
-        let at = |ready, rect: Rect| hit(Page::Focus, ready, rect.x + 5.0, rect.y + 5.0);
+        let at = |ready, rect: Rect| hit(Page::Focus, ready, 12, rect.x + 5.0, rect.y + 5.0);
         for (place, minutes) in PRESETS {
             assert_eq!(at(false, place), Some(Hit::Start(minutes)));
         }
@@ -384,7 +476,7 @@ mod tests {
 
     #[test]
     fn without_a_key_only_key_buttons_work() {
-        let at = |rect: Rect| hit(Page::Ask, false, rect.x + 5.0, rect.y + 5.0);
+        let at = |rect: Rect| hit(Page::Ask, false, 12, rect.x + 5.0, rect.y + 5.0);
         assert_eq!(at(PASTE_KEY), Some(Hit::PasteKey));
         assert_eq!(at(GET_KEY), Some(Hit::GetKey));
         assert_eq!(at(ASK_INPUT), None);
@@ -420,6 +512,27 @@ mod tests {
             assert_eq!(drop_zone(place.x), page);
             assert_eq!(drop_zone(place.x + place.w), page);
         }
+    }
+
+    #[test]
+    fn settings_have_their_controls() {
+        assert_eq!(on(Page::Settings, CITY_BOX), Some(Hit::Field));
+        assert_eq!(on(Page::Settings, MY_LOCATION), Some(Hit::MyLocation));
+        for row in 0..MOST_CITIES {
+            assert_eq!(on(Page::Settings, found(row)), Some(Hit::Found(row)));
+        }
+        for index in 0..MOVABLE {
+            assert_eq!(on(Page::Settings, chip(index)), Some(Hit::Chip(index)));
+        }
+    }
+
+    #[test]
+    fn everything_stays_above_the_dots() {
+        let edge = dot(Page::Settings, 12, 0).y;
+        for place in [chip(MOVABLE - 1), day(41), gauge(1, 0, true), zone(1, 2), MY_LOCATION] {
+            assert!(place.y + place.h <= edge, "{place:?}");
+        }
+        assert!(found(MOST_CITIES - 1).y + 20.0 <= MY_LOCATION.y);
     }
 
     #[test]
